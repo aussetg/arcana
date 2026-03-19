@@ -40,6 +40,7 @@ pub struct ExtractedRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SearchResult {
+    pub document_id: String,
     pub aa_id: String,
     pub title: Option<String>,
     pub author: Option<String>,

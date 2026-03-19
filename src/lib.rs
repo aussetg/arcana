@@ -1,13 +1,12 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
-pub mod db;
-pub mod download;
+pub mod corpus;
 pub mod extract;
-pub mod link_local;
+pub mod index;
 pub mod model;
 pub mod normalize;
 pub mod output;
-pub mod records;
-pub mod search;
+pub mod query;
 pub mod subjects;
+pub mod workspace;

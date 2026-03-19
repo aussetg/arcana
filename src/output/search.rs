@@ -1,7 +1,7 @@
+use crate::corpus::NormalizedDocument;
 use crate::model::SearchResult;
 use crate::output::report::{REPORT_VERSION, print_json as print_report_json};
-use crate::search::expand::ExpansionDebugReport;
-use crate::search::query::SearchFilters;
+use crate::query::SearchFilters;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -12,7 +12,9 @@ pub struct SearchReport {
     pub result_count: usize,
     pub results: Vec<SearchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expansion: Option<ExpansionDebugReport>,
+    pub inspected_corpus_generation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Vec<NormalizedDocument>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,7 +22,6 @@ pub struct SearchRequest {
     pub mode: SearchQueryMode,
     pub value: String,
     pub filters: SearchReportFilters,
-    pub expand_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -45,9 +46,7 @@ impl SearchReport {
         mode: SearchQueryMode,
         query: impl Into<String>,
         filters: &SearchFilters,
-        expand_requested: bool,
         results: Vec<SearchResult>,
-        expansion: Option<ExpansionDebugReport>,
     ) -> Self {
         Self {
             report_version: REPORT_VERSION,
@@ -61,20 +60,26 @@ impl SearchReport {
                     year: filters.year,
                     limit: filters.limit,
                 },
-                expand_requested,
             },
             result_count: results.len(),
             results,
-            expansion,
+            inspected_corpus_generation_id: None,
+            documents: None,
         }
+    }
+
+    pub fn with_documents(
+        mut self,
+        corpus_generation_id: impl Into<String>,
+        documents: Vec<NormalizedDocument>,
+    ) -> Self {
+        self.inspected_corpus_generation_id = Some(corpus_generation_id.into());
+        self.documents = Some(documents);
+        self
     }
 }
 
 pub fn print_text(report: &SearchReport) {
-    if let Some(expansion_debug) = report.expansion.as_ref() {
-        print_expansion_debug(expansion_debug);
-    }
-
     if report.results.is_empty() {
         println!("no results");
         return;
@@ -87,35 +92,6 @@ pub fn print_text(report: &SearchReport) {
 
 pub fn print_json(report: &SearchReport) -> anyhow::Result<()> {
     print_report_json(report)
-}
-
-fn print_expansion_debug(report: &ExpansionDebugReport) {
-    eprintln!("[expand] query: {}", report.query_norm);
-    eprintln!("[expand] attempted: {}", report.attempted);
-    eprintln!("[expand] cache: {}", report.cache_path.display());
-    eprintln!("[expand] cache-hit: {}", report.cache_hit);
-
-    if let Some(provider) = &report.provider {
-        eprintln!("[expand] provider: {provider}");
-    }
-
-    for accepted in &report.accepted {
-        eprintln!(
-            "[expand] accepted: {:?} kind={:?} confidence={:?} hits={}",
-            accepted.text, accepted.kind, accepted.confidence, accepted.corpus_hits
-        );
-    }
-
-    for rejected in &report.rejected {
-        eprintln!(
-            "[expand] rejected: {:?} ({})",
-            rejected.text, rejected.reason
-        );
-    }
-
-    if let Some(reason) = &report.fallback_reason {
-        eprintln!("[expand] fallback: {reason}");
-    }
 }
 
 fn print_result(index: usize, result: &SearchResult) {
@@ -142,6 +118,7 @@ fn print_result(index: usize, result: &SearchResult) {
     }
 
     println!("   aa_id: {}", result.aa_id);
+    println!("   document_id: {}", result.document_id);
 
     if let Some(source) = &result.primary_source {
         println!("   source: {source}");

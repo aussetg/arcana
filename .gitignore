@@ -90,6 +90,9 @@ rustc-ice-*.txt
 *.expand-cache.sqlite3-shm
 *.expand-cache.sqlite3-wal
 
+## Local benchmark source material
+/bench/private/
+
 ## Tags
 tags
 tags.*
@@ -121,7 +124,11 @@ test-dashboard/
 flake.lock
 /default.nix
 
+# Rust Build
+.cargo
+
 # Before adding new lines, see the comment at the top.
 .agent
 AGENT.md
 docs
+.pi

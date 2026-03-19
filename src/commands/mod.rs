@@ -1,5 +1,6 @@
-pub mod build;
 pub mod config;
-pub mod download;
-pub mod link_local;
+pub mod corpus;
+pub mod index;
+pub mod ingest;
+pub mod inspect;
 pub mod search;

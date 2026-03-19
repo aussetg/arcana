@@ -12,9 +12,6 @@ use crate::config::path::{
 
 const DEFAULT_SECRET_KEY_ENV: &str = "ANNAS_ARCHIVE_SECRET_KEY";
 const DEFAULT_FAST_DOWNLOAD_API_URL: &str = "https://annas-archive.gl/dyn/api/fast_download.json";
-const DEFAULT_EXPAND_COMMAND: &str = "llama-cli";
-const DEFAULT_EXPAND_MODEL: &str = "~/Models/models--unsloth--Qwen3.5-0.8B-GGUF/snapshots/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-UD-Q4_K_XL.gguf";
-const DEFAULT_EXPAND_TIMEOUT_SECS: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,14 +42,10 @@ pub struct Resolved<T> {
 pub struct ResolvedConfig {
     pub config_file: PathBuf,
     pub config_exists: bool,
-    pub db_path: Resolved<PathBuf>,
+    pub workspace_path: Resolved<PathBuf>,
     pub download_dir: Resolved<PathBuf>,
     pub secret_key_env: Resolved<String>,
     pub fast_download_api_url: Resolved<String>,
-    pub expand_cache_path: Resolved<PathBuf>,
-    pub expand_model_path: Resolved<PathBuf>,
-    pub expand_command: Resolved<String>,
-    pub expand_timeout_secs: Resolved<u64>,
 }
 
 pub fn resolve() -> Result<ResolvedConfig> {
@@ -60,8 +53,8 @@ pub fn resolve() -> Result<ResolvedConfig> {
     let config_exists = config_file.exists();
     let file = load_file(&config_file)?;
 
-    let db_path = file
-        .db_path
+    let workspace_path = file
+        .workspace_path
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(|value| Resolved {
@@ -69,7 +62,7 @@ pub fn resolve() -> Result<ResolvedConfig> {
             source: ValueSource::ConfigFile,
         })
         .unwrap_or(Resolved {
-            value: config_dir()?.join("arcana.sqlite3"),
+            value: config_dir()?.join("workspace"),
             source: ValueSource::Default,
         });
 
@@ -100,56 +93,14 @@ pub fn resolve() -> Result<ResolvedConfig> {
         file.fast_download_api_url.as_deref(),
         DEFAULT_FAST_DOWNLOAD_API_URL,
     );
-    let expand_command = resolve_string(file.expand_command.as_deref(), DEFAULT_EXPAND_COMMAND);
-
-    let expand_model_path = file
-        .expand_model_path
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| Resolved {
-            value: expand_tilde_path(value),
-            source: ValueSource::ConfigFile,
-        })
-        .unwrap_or(Resolved {
-            value: expand_tilde_path(DEFAULT_EXPAND_MODEL),
-            source: ValueSource::Default,
-        });
-
-    let expand_cache_path = file
-        .expand_cache_path
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| Resolved {
-            value: expand_tilde_path(value),
-            source: ValueSource::ConfigFile,
-        })
-        .unwrap_or(Resolved {
-            value: crate::search::expand::default_cache_path(&db_path.value),
-            source: ValueSource::Default,
-        });
-
-    let expand_timeout_secs = file
-        .expand_timeout_secs
-        .map(|value| Resolved {
-            value,
-            source: ValueSource::ConfigFile,
-        })
-        .unwrap_or(Resolved {
-            value: DEFAULT_EXPAND_TIMEOUT_SECS,
-            source: ValueSource::Default,
-        });
 
     Ok(ResolvedConfig {
         config_file,
         config_exists,
-        db_path,
+        workspace_path,
         download_dir,
         secret_key_env,
         fast_download_api_url,
-        expand_cache_path,
-        expand_model_path,
-        expand_command,
-        expand_timeout_secs,
     })
 }
 
@@ -167,8 +118,8 @@ fn resolve_string(config_value: Option<&str>, default: &str) -> Resolved<String>
 }
 
 impl ResolvedConfig {
-    pub fn db_path(&self) -> PathBuf {
-        self.db_path.value.clone()
+    pub fn workspace_path(&self) -> PathBuf {
+        self.workspace_path.value.clone()
     }
 
     pub fn download_dir(&self) -> PathBuf {
@@ -181,22 +132,6 @@ impl ResolvedConfig {
 
     pub fn fast_download_api_url(&self) -> &str {
         &self.fast_download_api_url.value
-    }
-
-    pub fn expand_cache_path(&self) -> PathBuf {
-        self.expand_cache_path.value.clone()
-    }
-
-    pub fn expand_model_path(&self) -> PathBuf {
-        self.expand_model_path.value.clone()
-    }
-
-    pub fn expand_command(&self) -> &str {
-        &self.expand_command.value
-    }
-
-    pub fn expand_timeout_secs(&self) -> u64 {
-        self.expand_timeout_secs.value
     }
 
     pub fn secret_key(&self) -> Result<String> {
@@ -231,10 +166,10 @@ mod tests {
     #[test]
     fn file_config_still_deserializes() {
         let config = serde_yaml::from_str::<FileConfig>(
-            "db_path: \"~/db/arcana.sqlite3\"\ndownload_dir: \"~/downloads/arcana\"\n",
+            "workspace_path: \"~/arcana/workspace\"\ndownload_dir: \"~/downloads/arcana\"\n",
         )
         .unwrap();
-        assert_eq!(config.db_path.as_deref(), Some("~/db/arcana.sqlite3"));
+        assert_eq!(config.workspace_path.as_deref(), Some("~/arcana/workspace"));
         assert_eq!(config.download_dir.as_deref(), Some("~/downloads/arcana"));
     }
 

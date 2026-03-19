@@ -5,7 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rusqlite::Connection;
 use serde_json::Value;
 
 fn bin() -> PathBuf {
@@ -70,220 +69,353 @@ fn run_ok_with_env(args: &[&str], envs: &[(&str, &str)], remove_envs: &[&str]) -
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn run_fail(args: &[&str]) -> (String, String) {
-    let output = Command::new(bin()).args(args).output().unwrap();
-    assert!(
-        !output.status.success(),
-        "command unexpectedly succeeded: {:?}",
-        args
-    );
-    (
-        String::from_utf8(output.stdout).unwrap(),
-        String::from_utf8(output.stderr).unwrap(),
-    )
-}
-
 #[test]
-fn build_search_and_link_local_cli_end_to_end() {
-    let root = unique_temp_dir("portable");
+fn ingest_and_activate_corpus_generation_cli_end_to_end() {
+    let root = unique_temp_dir("ingest-corpus");
+    let workspace = root.join("workspace");
     let shard = root.join("aarecords__0.json.gz");
-    let db = root.join("arcana.sqlite3");
-    let books = root.join("books");
-    fs::create_dir_all(&books).unwrap();
     write_gz_shard_from_fixture("sample_records.ndjson", &shard);
 
-    let build_out = run_ok(&[
-        "build",
+    let ingest_out = run_ok(&[
+        "ingest",
+        "aa",
+        "--use",
         "--input",
         root.to_str().unwrap(),
-        "--output",
-        db.to_str().unwrap(),
-        "--replace",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
-    assert!(build_out.contains("built database"));
+    assert!(ingest_out.contains("ingested corpus generation"));
+    assert!(ingest_out.contains("active: true"));
 
-    let search_out = run_ok(&[
-        "search",
-        "--db",
-        db.to_str().unwrap(),
-        "large language models",
+    let generations_dir = workspace.join("corpora/library/generations");
+    let generation = fs::read_dir(&generations_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let generation_name = generation
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let current = workspace.join("corpora/library/current");
+    let target = fs::read_link(&current).unwrap();
+    assert_eq!(target, generation);
+
+    let list_out = run_ok(&[
+        "corpus",
+        "list",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
-    assert!(search_out.contains("Large Language Models in Practice"));
+    assert!(list_out.contains("corp_"));
 
-    let search_json = run_ok(&[
-        "search",
-        "--db",
-        db.to_str().unwrap(),
-        "--json",
-        "large language models",
+    let show_out = run_ok(&[
+        "corpus",
+        "show",
+        &generation_name,
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
-    let search_value: Value = serde_json::from_str(&search_json).unwrap();
-    assert_eq!(search_value["report_version"], 1);
-    assert_eq!(search_value["kind"], "search_report");
-    assert_eq!(search_value["request"]["mode"], "keyword");
-    assert_eq!(search_value["request"]["value"], "large language models");
-    assert_eq!(search_value["request"]["expand_requested"], false);
-    assert_eq!(search_value["result_count"], 1);
-    assert_eq!(search_value["results"][0]["aa_id"], "aa-llm-1");
+    assert!(show_out.contains("generation_id:"));
+    assert!(show_out.contains("document_count:"));
 
-    let exact_json = run_ok(&[
-        "search",
-        "--db",
-        db.to_str().unwrap(),
-        "--json",
-        "--isbn",
-        "9789401771993",
+    let show_latest_out = run_ok(&[
+        "corpus",
+        "show",
+        "--latest",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
-    let exact_value: Value = serde_json::from_str(&exact_json).unwrap();
-    assert_eq!(exact_value["request"]["mode"], "isbn");
-    assert_eq!(exact_value["request"]["value"], "9789401771993");
+    assert!(show_latest_out.contains("generation_id:"));
 
-    let exact_out = run_ok(&[
-        "search",
-        "--db",
-        db.to_str().unwrap(),
-        "--isbn",
-        "9789401771993",
+    let use_latest_out = run_ok(&[
+        "corpus",
+        "use",
+        "--latest",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
-    assert!(exact_out.contains("The Essential Guide to N-of-1 Trials in Health"));
-
-    let portable_file = books
-        .join("The Essential Guide to N-of-1 Trials in Health -- 9789401771993 -- local copy.pdf");
-    fs::write(&portable_file, b"portable fixture").unwrap();
-
-    let dry_run = Command::new(bin())
-        .args([
-            "link-local",
-            "--db",
-            db.to_str().unwrap(),
-            "--scan",
-            books.to_str().unwrap(),
-            "--dry-run",
-            "--verbose",
-        ])
-        .output()
-        .unwrap();
-    assert!(dry_run.status.success());
-    let dry_stderr = String::from_utf8(dry_run.stderr).unwrap();
-    assert!(dry_stderr.contains("would-link"));
-
-    let dry_json = run_ok(&[
-        "link-local",
-        "--db",
-        db.to_str().unwrap(),
-        "--scan",
-        books.to_str().unwrap(),
-        "--dry-run",
-        "--json",
-    ]);
-    let dry_json_value: Value = serde_json::from_str(&dry_json).unwrap();
-    assert_eq!(dry_json_value["report_version"], 1);
-    assert_eq!(dry_json_value["kind"], "link_local_report");
-    assert_eq!(dry_json_value["dry_run"], true);
-    assert_eq!(dry_json_value["entries"][0]["status"], "would_link");
-    assert_eq!(dry_json_value["entries"][0]["matched"]["method"], "isbn");
-    assert!(
-        dry_json_value["entries"][0]["matched"]["evidence"]["summary"]
-            .as_str()
-            .unwrap()
-            .contains("isbn13")
-    );
-    assert!(
-        dry_json_value["entries"][0]["identifiers"]["isbn13_candidates"]
-            .as_array()
-            .unwrap()
-            .len()
-            >= 1
-    );
-
-    let conn = Connection::open(&db).unwrap();
-    let dry_local_path: Option<String> = conn
-        .query_row(
-            "SELECT local_path FROM records WHERE aa_id = 'aa-nof1-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(dry_local_path.is_none());
-    drop(conn);
-
-    let link_out = run_ok(&[
-        "link-local",
-        "--db",
-        db.to_str().unwrap(),
-        "--scan",
-        books.to_str().unwrap(),
-    ]);
-    assert!(link_out.contains("linked local files"));
-
-    let conn = Connection::open(&db).unwrap();
-    let linked_local_path: Option<String> = conn
-        .query_row(
-            "SELECT local_path FROM records WHERE aa_id = 'aa-nof1-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(linked_local_path.is_some());
+    assert!(use_latest_out.contains("active corpus generation"));
 
     let _ = fs::remove_dir_all(root);
 }
 
 #[test]
-fn link_local_hash_md5_cli_end_to_end() {
-    let root = unique_temp_dir("hash-md5");
+fn build_activate_and_search_index_cli_end_to_end() {
+    let root = unique_temp_dir("index-build");
+    let workspace = root.join("workspace");
     let shard = root.join("aarecords__0.json.gz");
-    let db = root.join("arcana.sqlite3");
-    let books = root.join("books");
-    fs::create_dir_all(&books).unwrap();
-
-    let local_file = books.join("unrelated-name.pdf");
-    fs::write(&local_file, b"hello").unwrap();
-    let content_md5 = format!("{:x}", md5::compute(b"hello"));
-
-    let ndjson = format!(
-        "{{\"_source\":{{\"id\":\"aa-md5-1\",\"search_only_fields\":{{\"search_title\":\"Hash Verified Book\",\"search_author\":\"Hash Author\",\"search_year\":\"2024\",\"search_most_likely_language_code\":[\"en\"],\"search_extension\":\"pdf\"}},\"file_unified_data\":{{\"identifiers_unified\":{{\"md5\":[\"{content_md5}\"]}}}}}}}}\n"
-    );
-    let file = fs::File::create(&shard).unwrap();
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    use std::io::Write;
-    encoder.write_all(ndjson.as_bytes()).unwrap();
-    encoder.finish().unwrap();
+    write_gz_shard_from_fixture("sample_records.ndjson", &shard);
 
     run_ok(&[
-        "build",
+        "ingest",
+        "aa",
         "--input",
         root.to_str().unwrap(),
-        "--output",
-        db.to_str().unwrap(),
-        "--replace",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
     ]);
 
-    let output = Command::new(bin())
-        .args([
-            "link-local",
-            "--db",
-            db.to_str().unwrap(),
-            "--scan",
-            books.to_str().unwrap(),
-            "--hash-md5",
-            "--verbose",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("[md5:content]"));
+    let corpus_generations_dir = workspace.join("corpora/library/generations");
+    let corpus_generation = fs::read_dir(&corpus_generations_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let corpus_generation_name = corpus_generation
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
-    let conn = Connection::open(&db).unwrap();
-    let linked_local_path: Option<String> = conn
-        .query_row(
-            "SELECT local_path FROM records WHERE aa_id = 'aa-md5-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(linked_local_path.is_some());
+    run_ok(&[
+        "corpus",
+        "use",
+        &corpus_generation_name,
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+    ]);
+
+    let build_out = run_ok(&[
+        "index",
+        "build",
+        "--use",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(build_out.contains("built index generation"));
+    assert!(build_out.contains("active: true"));
+
+    let index_generations_dir =
+        workspace.join("indexes/library/tantivy/document_lexical/generations");
+    let index_generation = fs::read_dir(&index_generations_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(index_generation.join("manifest.yaml").exists());
+    assert!(index_generation.join("index/meta.json").exists());
+
+    let index_generation_name = index_generation
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let use_out = run_ok(&[
+        "index",
+        "use",
+        "--latest",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(use_out.contains("active index generation"));
+
+    let current = workspace.join("indexes/library/tantivy/document_lexical/current");
+    let target = fs::read_link(&current).unwrap();
+    assert_eq!(target, index_generation);
+
+    let list_out = run_ok(&[
+        "index",
+        "list",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(list_out.contains("idx_"));
+
+    let show_out = run_ok(&[
+        "index",
+        "show",
+        &index_generation_name,
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(show_out.contains("generation_id:"));
+    assert!(show_out.contains("index_schema_marker:"));
+
+    let show_latest_out = run_ok(&[
+        "index",
+        "show",
+        "--latest",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(show_latest_out.contains("generation_id:"));
+    assert!(show_latest_out.contains("index_schema_marker:"));
+
+    let inspect_out = run_ok(&[
+        "inspect",
+        "doc",
+        "aa:aa-llm-1",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+    ]);
+    assert!(inspect_out.contains("document_id: aa:aa-llm-1"));
+    assert!(inspect_out.contains("title: Large Language Models in Practice"));
+
+    let inspect_json = run_ok(&[
+        "inspect",
+        "--json",
+        "doc",
+        "aa:aa-llm-1",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+    ]);
+    let inspect_value: Value = serde_json::from_str(&inspect_json).unwrap();
+    assert_eq!(inspect_value["kind"], "inspect_document_report");
+    assert_eq!(inspect_value["document"]["document_id"], "aa:aa-llm-1");
+
+    let search_out = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "large language models",
+    ]);
+    assert!(search_out.contains("Large Language Models in Practice"));
+
+    let search_show_doc_out = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--show-doc",
+        "large language models",
+    ]);
+    assert!(search_show_doc_out.contains("document_id: aa:aa-llm-1"));
+    assert!(search_show_doc_out.contains("generation_id: corp_"));
+    assert!(search_show_doc_out.contains("title: Large Language Models in Practice"));
+
+    let search_json = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+        "--isbn",
+        "9780131103627",
+    ]);
+    let search_value: Value = serde_json::from_str(&search_json).unwrap();
+    assert_eq!(search_value["report_version"], 1);
+    assert_eq!(search_value["kind"], "search_report");
+    assert_eq!(search_value["request"]["mode"], "isbn");
+    assert_eq!(search_value["result_count"], 1);
+
+    let search_show_doc_json = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+        "--show-doc",
+        "--isbn",
+        "9780131103627",
+    ]);
+    let search_show_doc_value: Value = serde_json::from_str(&search_show_doc_json).unwrap();
+    assert_eq!(search_show_doc_value["kind"], "search_report");
+    assert_eq!(search_show_doc_value["result_count"], 1);
+    assert_eq!(
+        search_show_doc_value["documents"][0]["document_id"],
+        "aa:aa-llm-1"
+    );
+    assert!(
+        search_show_doc_value["inspected_corpus_generation_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("corp_")
+    );
+
+    let corpus_old = workspace.join("corpora/library/generations/corp_old_manual");
+    fs::create_dir_all(&corpus_old).unwrap();
+    fs::write(
+        corpus_old.join("manifest.yaml"),
+        "manifest_kind: corpus_generation\ngenerated_at: 2026-03-18T12:00:00Z\ngeneration_id: corp_old_manual\ncorpus: library\nsource_adapter: aa\nstats:\n  document_count: 1\n  identifier_count: 0\n  input_record_count: 1\n  dropped_record_count: 0\n  warning_count: 0\nsnapshots:\n  - path: snapshots/part-00000.ndjson\n    format: ndjson\n    compression: null\n    document_count: 1\n",
+    )
+    .unwrap();
+    let corpus_rm_out = run_ok(&[
+        "corpus",
+        "rm",
+        "corp_old_manual",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+    ]);
+    assert!(corpus_rm_out.contains("removed corpus generation"));
+    assert!(!corpus_old.exists());
+
+    let index_old =
+        workspace.join("indexes/library/tantivy/document_lexical/generations/idx_old_manual");
+    fs::create_dir_all(index_old.join("index")).unwrap();
+    fs::write(
+        index_old.join("manifest.yaml"),
+        "manifest_kind: index_generation\nmanifest_schema: arcana.manifest/index-generation\ngenerated_at: 2026-03-18T12:00:00Z\ngeneration_id: idx_old_manual\ncorpus: library\ncreated_by:\n  arcana_build: test\n  command: test\nengine: tantivy\nindex_kind: document_lexical\nbuilt_from:\n  corpus_generation_id: corp_test\n  source_adapter: aa\n  document_schema_marker: normalized-document/books-papers\nindex_policy:\n  index_schema_marker: tantivy/document_lexical/v1\n  analyzer_marker: tantivy/default\n  ranking_marker: bm25/default\nstats:\n  document_count: 1\n  snapshot_count: 1\n",
+    )
+    .unwrap();
+    let index_rm_out = run_ok(&[
+        "index",
+        "rm",
+        "idx_old_manual",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--engine",
+        "tantivy",
+        "--kind",
+        "document_lexical",
+    ]);
+    assert!(index_rm_out.contains("removed index generation"));
+    assert!(!index_old.exists());
 
     let _ = fs::remove_dir_all(root);
 }
@@ -322,7 +454,7 @@ fn config_cli_supports_path_init_and_json() {
     assert!(expected_path.is_file());
 
     let config_text = fs::read_to_string(&expected_path).unwrap();
-    assert!(config_text.contains("db_path:"));
+    assert!(config_text.contains("workspace_path:"));
     assert!(config_text.contains("download_dir:"));
     assert!(config_text.contains("secret_key_env:"));
 
@@ -335,151 +467,10 @@ fn config_cli_supports_path_init_and_json() {
     assert_eq!(json["report_version"], 1);
     assert_eq!(json["kind"], "config_report");
     assert_eq!(json["config_exists"], true);
-    assert_eq!(json["values"]["db_path"]["source"], "config_file");
+    assert_eq!(json["values"]["workspace_path"]["source"], "config_file");
     assert_eq!(
         json["values"]["secret_key_env"]["value"],
         "ANNAS_ARCHIVE_SECRET_KEY"
-    );
-
-    let init_json_out = run_ok_with_env(
-        &["config", "--json", "init", "--force"],
-        &[("HOME", home.to_str().unwrap())],
-        &["XDG_CONFIG_HOME", "XDG_DOWNLOAD_DIR"],
-    );
-    let init_json: Value = serde_json::from_str(&init_json_out).unwrap();
-    assert_eq!(init_json["report_version"], 1);
-    assert_eq!(init_json["kind"], "config_init_report");
-    assert_eq!(init_json["path"], expected_path.display().to_string());
-    assert_eq!(init_json["created"], true);
-    assert_eq!(init_json["overwritten"], true);
-
-    let duplicate_init = Command::new(bin())
-        .args(["config", "init"])
-        .env("HOME", home.to_str().unwrap())
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DOWNLOAD_DIR")
-        .output()
-        .unwrap();
-    assert!(!duplicate_init.status.success());
-    assert!(String::from_utf8_lossy(&duplicate_init.stderr).contains("already exists"));
-
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn download_cli_supports_json_output_for_verified_existing_files() {
-    let root = unique_temp_dir("download-json");
-    let shard = root.join("aarecords__0.json.gz");
-    let db = root.join("arcana.sqlite3");
-    let output_dir = root.join("downloads");
-    fs::create_dir_all(&output_dir).unwrap();
-
-    let md5_value = format!("{:x}", md5::compute(b"hello"));
-    let ndjson = format!(
-        "{{\"_source\":{{\"id\":\"aa-download-1\",\"search_only_fields\":{{\"search_title\":\"Download Fixture\",\"search_author\":\"Fixture Author\",\"search_year\":\"2024\",\"search_most_likely_language_code\":[\"en\"],\"search_extension\":\"pdf\"}},\"file_unified_data\":{{\"identifiers_unified\":{{\"md5\":[\"{md5_value}\"]}}}}}}}}\n"
-    );
-    let file = fs::File::create(&shard).unwrap();
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    use std::io::Write;
-    encoder.write_all(ndjson.as_bytes()).unwrap();
-    encoder.finish().unwrap();
-
-    run_ok(&[
-        "build",
-        "--input",
-        root.to_str().unwrap(),
-        "--output",
-        db.to_str().unwrap(),
-        "--replace",
-    ]);
-
-    let existing_file = output_dir.join("aa-download-1.pdf");
-    fs::write(&existing_file, b"hello").unwrap();
-
-    let json_out = run_ok(&[
-        "download",
-        "--db",
-        db.to_str().unwrap(),
-        "--md5",
-        &md5_value,
-        "--output-dir",
-        output_dir.to_str().unwrap(),
-        "--json",
-    ]);
-    let json: Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(json["report_version"], 1);
-    assert_eq!(json["kind"], "download_report");
-    assert_eq!(json["request"]["selector"]["mode"], "md5");
-    assert_eq!(json["request"]["selector"]["value"], md5_value);
-    assert_eq!(json["record"]["aa_id"], "aa-download-1");
-    assert_eq!(json["outcome"]["status"], "already_present");
-    assert_eq!(json["outcome"]["network_used"], false);
-    assert_eq!(json["outcome"]["md5_checked"], true);
-    assert_eq!(json["outcome"]["md5_ok"], true);
-    assert_eq!(json["outcome"]["local_path_updated"], true);
-
-    let conn = Connection::open(&db).unwrap();
-    let local_path: Option<String> = conn
-        .query_row(
-            "SELECT local_path FROM records WHERE aa_id = 'aa-download-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(local_path.as_deref(), Some(existing_file.to_str().unwrap()));
-
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn download_json_errors_are_structured() {
-    let root = unique_temp_dir("download-json-error");
-    let shard = root.join("aarecords__0.json.gz");
-    let db = root.join("arcana.sqlite3");
-    let output_dir = root.join("downloads");
-    fs::create_dir_all(&output_dir).unwrap();
-
-    let md5_value = format!("{:x}", md5::compute(b"hello"));
-    let ndjson = format!(
-        "{{\"_source\":{{\"id\":\"aa-download-err-1\",\"search_only_fields\":{{\"search_title\":\"Download Fixture\",\"search_author\":\"Fixture Author\",\"search_year\":\"2024\",\"search_most_likely_language_code\":[\"en\"],\"search_extension\":\"pdf\"}},\"file_unified_data\":{{\"identifiers_unified\":{{\"md5\":[\"{md5_value}\"]}}}}}}}}\n"
-    );
-    let file = fs::File::create(&shard).unwrap();
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    use std::io::Write;
-    encoder.write_all(ndjson.as_bytes()).unwrap();
-    encoder.finish().unwrap();
-
-    run_ok(&[
-        "build",
-        "--input",
-        root.to_str().unwrap(),
-        "--output",
-        db.to_str().unwrap(),
-        "--replace",
-    ]);
-
-    let existing_file = output_dir.join("aa-download-err-1.pdf");
-    fs::write(&existing_file, b"different bytes").unwrap();
-
-    let (_stdout, stderr) = run_fail(&[
-        "download",
-        "--db",
-        db.to_str().unwrap(),
-        "--md5",
-        &md5_value,
-        "--output-dir",
-        output_dir.to_str().unwrap(),
-        "--json",
-    ]);
-    let json: Value = serde_json::from_str(&stderr).unwrap();
-    assert_eq!(json["report_version"], 1);
-    assert_eq!(json["kind"], "error_report");
-    assert_eq!(json["command"], "download");
-    assert!(
-        json["message"]
-            .as_str()
-            .unwrap()
-            .contains("destination already exists but md5 does not match expected record")
     );
 
     let _ = fs::remove_dir_all(root);

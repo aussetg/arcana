@@ -8,9 +8,9 @@ pub fn print_text(config: &ResolvedConfig) -> Result<()> {
     println!("config_file: {}", config.config_file.display());
     println!("config_exists: {}", config.config_exists);
     println!(
-        "db_path: {} [{}]",
-        config.db_path.value.display(),
-        config.db_path.source
+        "workspace_path: {} [{}]",
+        config.workspace_path.value.display(),
+        config.workspace_path.source
     );
     println!(
         "download_dir: {} [{}]",
@@ -25,24 +25,6 @@ pub fn print_text(config: &ResolvedConfig) -> Result<()> {
     println!(
         "fast_download_api_url: {} [{}]",
         config.fast_download_api_url.value, config.fast_download_api_url.source
-    );
-    println!(
-        "expand_cache_path: {} [{}]",
-        config.expand_cache_path.value.display(),
-        config.expand_cache_path.source
-    );
-    println!(
-        "expand_command: {} [{}]",
-        config.expand_command.value, config.expand_command.source
-    );
-    println!(
-        "expand_model_path: {} [{}]",
-        config.expand_model_path.value.display(),
-        config.expand_model_path.source
-    );
-    println!(
-        "expand_timeout_secs: {} [{}]",
-        config.expand_timeout_secs.value, config.expand_timeout_secs.source
     );
 
     Ok(())
@@ -82,15 +64,11 @@ struct ConfigReport {
 
 #[derive(Debug, Serialize)]
 struct ConfigValues {
-    db_path: ConfigValue<String>,
+    workspace_path: ConfigValue<String>,
     download_dir: ConfigValue<String>,
     secret_key_env: ConfigValue<String>,
     secret_key_set: bool,
     fast_download_api_url: ConfigValue<String>,
-    expand_cache_path: ConfigValue<String>,
-    expand_command: ConfigValue<String>,
-    expand_model_path: ConfigValue<String>,
-    expand_timeout_secs: ConfigValue<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,18 +102,11 @@ impl From<&ResolvedConfig> for ConfigReport {
             config_file: config.config_file.display().to_string(),
             config_exists: config.config_exists,
             values: ConfigValues {
-                db_path: config_path_value(&config.db_path),
+                workspace_path: config_path_value(&config.workspace_path),
                 download_dir: config_path_value(&config.download_dir),
                 secret_key_env: config_string_value(&config.secret_key_env),
                 secret_key_set: config.secret_key_is_set(),
                 fast_download_api_url: config_string_value(&config.fast_download_api_url),
-                expand_cache_path: config_path_value(&config.expand_cache_path),
-                expand_command: config_string_value(&config.expand_command),
-                expand_model_path: config_path_value(&config.expand_model_path),
-                expand_timeout_secs: ConfigValue {
-                    value: config.expand_timeout_secs.value,
-                    source: config.expand_timeout_secs.source,
-                },
             },
         }
     }

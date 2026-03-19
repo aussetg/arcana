@@ -1,0 +1,556 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use tantivy::collector::TopDocs;
+use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
+use tantivy::schema::{FAST, INDEXED, STORED, STRING, Schema, SchemaBuilder, TEXT, Value};
+use tantivy::{DocAddress, Index, IndexReader, TantivyDocument, Term, doc};
+
+use crate::corpus::NormalizedDocument;
+use crate::model::SearchResult;
+use crate::query::SearchFilters;
+
+const TITLE_BOOST: f32 = 8.0;
+const AUTHORS_BOOST: f32 = 4.0;
+const SUBJECTS_BOOST: f32 = 2.5;
+const DESCRIPTION_BOOST: f32 = 1.0;
+const PUBLISHER_OR_VENUE_BOOST: f32 = 0.75;
+const EDITION_BOOST: f32 = 0.5;
+
+#[derive(Debug, Clone)]
+pub struct DocumentLexicalFields {
+    pub document_id: tantivy::schema::Field,
+    pub source_adapter: tantivy::schema::Field,
+    pub source_record_id: tantivy::schema::Field,
+    pub title_text: tantivy::schema::Field,
+    pub authors_text: tantivy::schema::Field,
+    pub authors_display: tantivy::schema::Field,
+    pub subjects_text: tantivy::schema::Field,
+    pub description_text: tantivy::schema::Field,
+    pub publisher_or_venue_text: tantivy::schema::Field,
+    pub edition_text: tantivy::schema::Field,
+    pub year: tantivy::schema::Field,
+    pub language_codes: tantivy::schema::Field,
+    pub extension: tantivy::schema::Field,
+    pub content_type: tantivy::schema::Field,
+    pub primary_source: tantivy::schema::Field,
+    pub document_kind_hint: tantivy::schema::Field,
+    pub source_rank: tantivy::schema::Field,
+    pub isbn10: tantivy::schema::Field,
+    pub isbn13: tantivy::schema::Field,
+    pub doi: tantivy::schema::Field,
+    pub md5: tantivy::schema::Field,
+    pub oclc: tantivy::schema::Field,
+    pub ol: tantivy::schema::Field,
+    pub zlib: tantivy::schema::Field,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentLexicalSchema {
+    pub schema: Schema,
+    pub fields: DocumentLexicalFields,
+}
+
+pub fn document_lexical_schema() -> DocumentLexicalSchema {
+    let mut builder = SchemaBuilder::default();
+
+    let document_id = builder.add_text_field("document_id", STRING | STORED);
+    let source_adapter = builder.add_text_field("source_adapter", STRING | STORED);
+    let source_record_id = builder.add_text_field("source_record_id", STRING | STORED);
+
+    let title_text = builder.add_text_field("title_text", TEXT | STORED);
+    let authors_text = builder.add_text_field("authors_text", TEXT);
+    let authors_display = builder.add_text_field("authors_display", STORED);
+    let subjects_text = builder.add_text_field("subjects_text", TEXT);
+    let description_text = builder.add_text_field("description_text", TEXT);
+    let publisher_or_venue_text = builder.add_text_field("publisher_or_venue_text", TEXT | STORED);
+    let edition_text = builder.add_text_field("edition_text", TEXT);
+
+    let year = builder.add_i64_field("year", INDEXED | FAST | STORED);
+    let language_codes = builder.add_text_field("language_codes", STRING | STORED);
+    let extension = builder.add_text_field("extension", STRING | STORED);
+    let content_type = builder.add_text_field("content_type", STRING | STORED);
+    let primary_source = builder.add_text_field("primary_source", STRING | STORED);
+    let document_kind_hint = builder.add_text_field("document_kind_hint", STRING | STORED);
+    let source_rank = builder.add_i64_field("source_rank", INDEXED | FAST | STORED);
+
+    let isbn10 = builder.add_text_field("isbn10", STRING);
+    let isbn13 = builder.add_text_field("isbn13", STRING);
+    let doi = builder.add_text_field("doi", STRING);
+    let md5 = builder.add_text_field("md5", STRING);
+    let oclc = builder.add_text_field("oclc", STRING);
+    let ol = builder.add_text_field("ol", STRING);
+    let zlib = builder.add_text_field("zlib", STRING);
+
+    let schema = builder.build();
+
+    DocumentLexicalSchema {
+        schema,
+        fields: DocumentLexicalFields {
+            document_id,
+            source_adapter,
+            source_record_id,
+            title_text,
+            authors_text,
+            authors_display,
+            subjects_text,
+            description_text,
+            publisher_or_venue_text,
+            edition_text,
+            year,
+            language_codes,
+            extension,
+            content_type,
+            primary_source,
+            document_kind_hint,
+            source_rank,
+            isbn10,
+            isbn13,
+            doi,
+            md5,
+            oclc,
+            ol,
+            zlib,
+        },
+    }
+}
+
+pub fn build_document_lexical_index(index_dir: &Path, snapshots: &[&Path]) -> Result<usize> {
+    let schema = document_lexical_schema();
+    let index = Index::create_in_dir(index_dir, schema.schema.clone())?;
+    let mut writer = index.writer(50_000_000)?;
+    let mut document_count = 0usize;
+
+    for snapshot in snapshots {
+        document_count += add_snapshot_documents(&mut writer, &schema.fields, snapshot)?;
+    }
+
+    writer.commit()?;
+    Ok(document_count)
+}
+
+pub fn search_document_lexical_index(
+    index_dir: &Path,
+    raw_query: &str,
+    filters: &SearchFilters,
+) -> Result<Vec<SearchResult>> {
+    let schema = document_lexical_schema();
+    let index = Index::open_in_dir(index_dir)
+        .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
+    let reader = index.reader()?;
+
+    let query_parser = QueryParser::for_index(
+        &index,
+        vec![
+            schema.fields.title_text,
+            schema.fields.authors_text,
+            schema.fields.subjects_text,
+            schema.fields.description_text,
+            schema.fields.publisher_or_venue_text,
+            schema.fields.edition_text,
+        ],
+    );
+    let mut query_parser = query_parser;
+    query_parser.set_field_boost(schema.fields.title_text, TITLE_BOOST);
+    query_parser.set_field_boost(schema.fields.authors_text, AUTHORS_BOOST);
+    query_parser.set_field_boost(schema.fields.subjects_text, SUBJECTS_BOOST);
+    query_parser.set_field_boost(schema.fields.description_text, DESCRIPTION_BOOST);
+    query_parser.set_field_boost(
+        schema.fields.publisher_or_venue_text,
+        PUBLISHER_OR_VENUE_BOOST,
+    );
+    query_parser.set_field_boost(schema.fields.edition_text, EDITION_BOOST);
+    let query = query_parser.parse_query(raw_query)?;
+
+    collect_search_results(&schema.fields, &reader, Box::new(query), filters)
+}
+
+pub fn search_document_lexical_exact(
+    index_dir: &Path,
+    kinds: &[&str],
+    value: &str,
+    filters: &SearchFilters,
+) -> Result<Vec<SearchResult>> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("exact lookup value is empty");
+    }
+
+    let schema = document_lexical_schema();
+    let index = Index::open_in_dir(index_dir)
+        .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
+    let reader = index.reader()?;
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+
+    for kind in kinds {
+        let Some(normalized) = crate::corpus::normalize_identifier_value(kind, value) else {
+            continue;
+        };
+        let Some(field) = exact_field_for_kind(&schema.fields, kind) else {
+            continue;
+        };
+        let term = Term::from_field_text(field, &normalized);
+        clauses.push((
+            Occur::Should,
+            Box::new(TermQuery::new(
+                term,
+                tantivy::schema::IndexRecordOption::Basic,
+            )),
+        ));
+    }
+
+    if clauses.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    collect_search_results(
+        &schema.fields,
+        &reader,
+        Box::new(BooleanQuery::new(clauses)),
+        filters,
+    )
+}
+
+fn collect_search_results(
+    fields: &DocumentLexicalFields,
+    reader: &IndexReader,
+    base_query: Box<dyn Query>,
+    filters: &SearchFilters,
+) -> Result<Vec<SearchResult>> {
+    let searcher = reader.searcher();
+    let query = filtered_query(fields, base_query, filters);
+    let docs = searcher.search(&query, &TopDocs::with_limit(filters.limit))?;
+    let mut results = Vec::with_capacity(docs.len());
+
+    for (score, address) in docs {
+        results.push(search_result_from_doc(fields, &searcher, address, score)?);
+    }
+
+    results.sort_by(|left, right| {
+        right
+            .bm25_score
+            .partial_cmp(&left.bm25_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.score_base_rank.cmp(&left.score_base_rank))
+            .then_with(|| left.aa_id.cmp(&right.aa_id))
+    });
+
+    Ok(results)
+}
+
+fn filtered_query(
+    fields: &DocumentLexicalFields,
+    base_query: Box<dyn Query>,
+    filters: &SearchFilters,
+) -> Box<dyn Query> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, base_query)];
+
+    if let Some(language) = &filters.language {
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.language_codes, &language.to_ascii_lowercase()),
+                tantivy::schema::IndexRecordOption::Basic,
+            )),
+        ));
+    }
+
+    if let Some(extension) = &filters.extension {
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.extension, extension),
+                tantivy::schema::IndexRecordOption::Basic,
+            )),
+        ));
+    }
+
+    if let Some(year) = filters.year {
+        clauses.push((
+            Occur::Must,
+            Box::new(RangeQuery::new_i64_bounds(
+                "year".to_string(),
+                std::ops::Bound::Included(year as i64),
+                std::ops::Bound::Included(year as i64),
+            )),
+        ));
+    }
+
+    if clauses.len() == 1 {
+        clauses
+            .pop()
+            .map(|(_, q)| q)
+            .unwrap_or_else(|| Box::new(AllQuery))
+    } else {
+        Box::new(BooleanQuery::new(clauses))
+    }
+}
+
+fn search_result_from_doc(
+    fields: &DocumentLexicalFields,
+    searcher: &tantivy::Searcher,
+    address: DocAddress,
+    score: f32,
+) -> Result<SearchResult> {
+    let document: TantivyDocument = searcher.doc(address)?;
+
+    let source_record_id = first_text(&document, fields.source_record_id).unwrap_or_default();
+    let document_id = first_text(&document, fields.document_id)
+        .unwrap_or_else(|| format!("aa:{source_record_id}"));
+
+    Ok(SearchResult {
+        document_id,
+        aa_id: source_record_id,
+        title: first_text(&document, fields.title_text),
+        author: first_text(&document, fields.authors_display),
+        year: first_i64(&document, fields.year).map(|value| value as i32),
+        language: first_text(&document, fields.language_codes),
+        extension: first_text(&document, fields.extension),
+        publisher: first_text(&document, fields.publisher_or_venue_text),
+        primary_source: first_text(&document, fields.primary_source),
+        score_base_rank: first_i64(&document, fields.source_rank),
+        local_path: None,
+        bm25_score: Some(score as f64),
+    })
+}
+
+fn exact_field_for_kind(
+    fields: &DocumentLexicalFields,
+    kind: &str,
+) -> Option<tantivy::schema::Field> {
+    match kind {
+        "isbn10" => Some(fields.isbn10),
+        "isbn13" => Some(fields.isbn13),
+        "doi" => Some(fields.doi),
+        "md5" => Some(fields.md5),
+        "oclc" => Some(fields.oclc),
+        "ol" => Some(fields.ol),
+        "zlib" => Some(fields.zlib),
+        _ => None,
+    }
+}
+
+fn first_text(document: &TantivyDocument, field: tantivy::schema::Field) -> Option<String> {
+    document
+        .get_first(field)
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn first_i64(document: &TantivyDocument, field: tantivy::schema::Field) -> Option<i64> {
+    document.get_first(field).and_then(|value| value.as_i64())
+}
+
+fn add_snapshot_documents(
+    writer: &mut tantivy::IndexWriter,
+    fields: &DocumentLexicalFields,
+    snapshot_path: &Path,
+) -> Result<usize> {
+    let file = File::open(snapshot_path)
+        .with_context(|| format!("failed to open {}", snapshot_path.display()))?;
+    let reader = BufReader::new(file);
+    let mut count = 0usize;
+
+    for (line_number, line) in reader.lines().enumerate() {
+        let line = line.with_context(|| format!("failed to read {}", snapshot_path.display()))?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let document: NormalizedDocument = serde_json::from_str(line).with_context(|| {
+            format!(
+                "failed to parse normalized document {} line {}",
+                snapshot_path.display(),
+                line_number + 1
+            )
+        })?;
+
+        writer.add_document(to_tantivy_document(fields, &document))?;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+fn to_tantivy_document(
+    fields: &DocumentLexicalFields,
+    document: &NormalizedDocument,
+) -> TantivyDocument {
+    let mut tantivy_doc = doc!(
+        fields.document_id => document.document_id.clone(),
+        fields.source_adapter => document.source.adapter.clone(),
+        fields.source_record_id => document.source.record_id.clone(),
+    );
+
+    if let Some(title) = &document.bibliographic.title {
+        tantivy_doc.add_text(fields.title_text, title);
+    }
+
+    if let Some(authors_display) = &document.bibliographic.authors_display {
+        tantivy_doc.add_text(fields.authors_display, authors_display);
+    }
+
+    for author in &document.bibliographic.authors {
+        tantivy_doc.add_text(fields.authors_text, author);
+    }
+
+    for subject in &document.bibliographic.subjects {
+        tantivy_doc.add_text(fields.subjects_text, subject);
+    }
+
+    if let Some(description) = &document.bibliographic.description {
+        tantivy_doc.add_text(fields.description_text, description);
+    }
+
+    if let Some(publisher_or_venue) = &document.bibliographic.publisher_or_venue {
+        tantivy_doc.add_text(fields.publisher_or_venue_text, publisher_or_venue);
+    }
+
+    if let Some(edition) = &document.bibliographic.edition {
+        tantivy_doc.add_text(fields.edition_text, edition);
+    }
+
+    if let Some(year) = document.bibliographic.year {
+        tantivy_doc.add_i64(fields.year, year as i64);
+    }
+
+    for language_code in &document.bibliographic.language_codes {
+        tantivy_doc.add_text(fields.language_codes, language_code);
+    }
+
+    if let Some(document_kind_hint) = &document.bibliographic.document_kind_hint {
+        tantivy_doc.add_text(fields.document_kind_hint, document_kind_hint);
+    }
+
+    if let Some(extension) = &document.format.extension {
+        tantivy_doc.add_text(fields.extension, extension);
+    }
+
+    if let Some(content_type) = &document.format.content_type {
+        tantivy_doc.add_text(fields.content_type, content_type);
+    }
+
+    if let Some(primary_source) = &document.source.primary_source {
+        tantivy_doc.add_text(fields.primary_source, primary_source);
+    }
+
+    if let Some(source_rank) = document
+        .ranking_hints
+        .as_ref()
+        .and_then(|ranking_hints| ranking_hints.source_rank)
+    {
+        tantivy_doc.add_i64(fields.source_rank, source_rank);
+    }
+
+    for identifier in &document.identifiers {
+        let field = match identifier.kind.as_str() {
+            "isbn10" => Some(fields.isbn10),
+            "isbn13" => Some(fields.isbn13),
+            "doi" => Some(fields.doi),
+            "md5" => Some(fields.md5),
+            "oclc" => Some(fields.oclc),
+            "ol" => Some(fields.ol),
+            "zlib" => Some(fields.zlib),
+            _ => None,
+        };
+
+        if let Some(field) = field {
+            tantivy_doc.add_text(field, &identifier.normalized_value);
+        }
+    }
+
+    tantivy_doc
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tantivy::Index;
+    use tantivy::collector::TopDocs;
+    use tantivy::query::QueryParser;
+
+    use crate::corpus::{
+        BibliographicMetadata, FormatMetadata, NormalizedDocument, RankingHints, SourceProvenance,
+    };
+
+    use super::{build_document_lexical_index, document_lexical_schema};
+
+    fn unique_temp_dir(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arcana-index-test-{name}-{nonce}"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn builds_searchable_tantivy_index_from_snapshot() {
+        let root = unique_temp_dir("tantivy-build");
+        let snapshot = root.join("part-00000.ndjson");
+        let index_dir = root.join("index");
+        fs::create_dir_all(&index_dir).unwrap();
+
+        let document = NormalizedDocument {
+            document_id: "aa:123".into(),
+            source: SourceProvenance {
+                adapter: "aa".into(),
+                record_id: "123".into(),
+                namespace: "aa".into(),
+                primary_source: Some("libgen".into()),
+                record_kind_hint: None,
+            },
+            identifiers: vec![],
+            bibliographic: BibliographicMetadata {
+                title: Some("Causal Inference for Search".into()),
+                authors_display: Some("A. Author".into()),
+                authors: vec!["A. Author".into()],
+                publisher_or_venue: Some("Example Press".into()),
+                edition: None,
+                subjects: vec!["information retrieval".into()],
+                description: Some("ranking and causal inference".into()),
+                year: Some(2024),
+                language_codes: vec!["en".into()],
+                document_kind_hint: Some("book".into()),
+            },
+            format: FormatMetadata {
+                extension: Some("pdf".into()),
+                content_type: Some("book_nonfiction".into()),
+                filesize_bytes: None,
+                original_filename: None,
+                cover_url: None,
+            },
+            source_hints: None,
+            ranking_hints: Some(RankingHints {
+                source_rank: Some(10),
+            }),
+        };
+        fs::write(
+            &snapshot,
+            format!("{}\n", serde_json::to_string(&document).unwrap()),
+        )
+        .unwrap();
+
+        let indexed = build_document_lexical_index(&index_dir, &[snapshot.as_path()]).unwrap();
+        assert_eq!(indexed, 1);
+
+        let schema = document_lexical_schema();
+        let index = Index::open_in_dir(&index_dir).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let query_parser = QueryParser::for_index(
+            &index,
+            vec![schema.fields.title_text, schema.fields.description_text],
+        );
+        let query = query_parser.parse_query("causal").unwrap();
+        let docs = searcher.search(&query, &TopDocs::with_limit(5)).unwrap();
+        assert_eq!(docs.len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

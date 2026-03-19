@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "arcana",
     version,
-    about = "Build a local SQLite search database from Anna's Archive metadata"
+    about = "Personal local-first retrieval for books and papers"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -14,22 +14,23 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    Build(crate::commands::build::BuildArgs),
     Config(crate::commands::config::ConfigArgs),
+    Corpus(crate::commands::corpus::CorpusArgs),
+    Ingest(crate::commands::ingest::IngestArgs),
+    Index(crate::commands::index::IndexArgs),
+    Inspect(crate::commands::inspect::InspectArgs),
     Search(crate::commands::search::SearchArgs),
-    #[command(name = "link-local")]
-    LinkLocal(crate::commands::link_local::LinkLocalArgs),
-    Download(crate::commands::download::DownloadArgs),
 }
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Build(args) => crate::commands::build::run(args),
         Command::Config(args) => crate::commands::config::run(args),
+        Command::Corpus(args) => crate::commands::corpus::run(args),
+        Command::Ingest(args) => crate::commands::ingest::run(args),
+        Command::Index(args) => crate::commands::index::run(args),
+        Command::Inspect(args) => crate::commands::inspect::run(args),
         Command::Search(args) => crate::commands::search::run(args),
-        Command::LinkLocal(args) => crate::commands::link_local::run(args),
-        Command::Download(args) => crate::commands::download::run(args),
     }
 }

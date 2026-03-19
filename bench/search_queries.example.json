@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "keyword_example",
+      "mode": "keyword",
+      "value": "large language models",
+      "limit": 10,
+      "filters": {
+        "language": "en",
+        "extension": "pdf"
+      },
+      "expected_any": [
+        "replace-with-aa-id"
+      ],
+      "notes": "Replace this placeholder case with a real benchmark query."
+    },
+    {
+      "name": "isbn_example",
+      "mode": "isbn",
+      "value": "9780131103627",
+      "limit": 5,
+      "expected_any": [
+        "replace-with-aa-id"
+      ],
+      "notes": "Exact lookup example. Add real expected AA IDs once the corpus is curated."
+    }
+  ]
+}

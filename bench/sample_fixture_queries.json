@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "keyword_llm_title",
+      "mode": "keyword",
+      "value": "large language models",
+      "limit": 10,
+      "filters": {
+        "language": "en",
+        "extension": "pdf"
+      },
+      "expected_any": [
+        "aa-llm-1"
+      ],
+      "notes": "Fixture known-item title search for the LLM sample book."
+    },
+    {
+      "name": "keyword_llm_author",
+      "mode": "keyword",
+      "value": "ada researcher language models",
+      "limit": 10,
+      "filters": {
+        "language": "en",
+        "extension": "pdf"
+      },
+      "expected_any": [
+        "aa-llm-1"
+      ],
+      "notes": "Fixture known-item author-plus-topic query for the LLM sample book."
+    },
+    {
+      "name": "keyword_nof1_title",
+      "mode": "keyword",
+      "value": "n-of-1 trials in health",
+      "limit": 10,
+      "filters": {
+        "language": "en",
+        "extension": "pdf"
+      },
+      "expected_any": [
+        "aa-nof1-1"
+      ],
+      "notes": "Fixture known-item title search for the N-of-1 trials sample book."
+    },
+    {
+      "name": "keyword_nof1_author",
+      "mode": "keyword",
+      "value": "nikles trials",
+      "limit": 10,
+      "filters": {
+        "language": "en",
+        "extension": "pdf"
+      },
+      "expected_any": [
+        "aa-nof1-1"
+      ],
+      "notes": "Fixture author-variant query for the N-of-1 trials sample book."
+    },
+    {
+      "name": "isbn_llm",
+      "mode": "isbn",
+      "value": "9780131103627",
+      "limit": 5,
+      "expected_any": [
+        "aa-llm-1"
+      ],
+      "notes": "Fixture exact ISBN lookup for the LLM sample book."
+    },
+    {
+      "name": "md5_nof1",
+      "mode": "md5",
+      "value": "c84811df7468e86be9e2b9e325326fd0",
+      "limit": 5,
+      "expected_any": [
+        "aa-nof1-1"
+      ],
+      "notes": "Fixture exact MD5 lookup for the N-of-1 trials sample book."
+    }
+  ]
+}
