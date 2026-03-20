@@ -1,9 +1,14 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use rayon::prelude::*;
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -15,6 +20,9 @@ const CORPUS_MANIFEST_SCHEMA: &str = "arcana.manifest/corpus-generation";
 const DOCUMENT_SCHEMA_MARKER: &str = "normalized-document/books-papers";
 const DOCUMENT_ID_POLICY_MARKER: &str = "aa:record-id";
 const IDENTIFIER_NORMALIZATION_MARKER: &str = "exact-identifiers/default";
+const PROGRESS_BATCH_SIZE: usize = 10_000;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+const SNAPSHOT_WRITER_CAPACITY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Args)]
 pub struct IngestArgs {
@@ -55,6 +63,9 @@ pub struct AaIngestArgs {
     #[arg(long)]
     pub max_records: Option<usize>,
 
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+
     #[arg(long, default_value_t = 250_000)]
     pub snapshot_max_documents: usize,
 }
@@ -78,6 +89,10 @@ fn run_aa(args: AaIngestArgs) -> Result<()> {
         bail!("--max-records must be greater than zero when provided");
     }
 
+    if matches!(args.jobs, Some(0)) {
+        bail!("--jobs must be greater than zero when provided");
+    }
+
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
@@ -87,6 +102,8 @@ fn run_aa(args: AaIngestArgs) -> Result<()> {
     if shards.is_empty() {
         bail!("no input shards found under {}", input.display());
     }
+
+    let jobs = args.jobs.unwrap_or_else(default_job_count);
 
     let now = OffsetDateTime::now_utc();
     let generated_at = now.format(&Rfc3339)?;
@@ -107,39 +124,60 @@ fn run_aa(args: AaIngestArgs) -> Result<()> {
     fs::create_dir_all(&snapshots_dir)
         .with_context(|| format!("failed to create {}", snapshots_dir.display()))?;
 
-    let mut writer = SnapshotSetWriter::new(&snapshots_dir, args.snapshot_max_documents)?;
+    eprintln!(
+        "ingest: discovered {} shard(s); using {} job(s)",
+        shards.len(),
+        jobs,
+    );
+
+    let progress = Arc::new(ProgressState::new(shards.len()));
+    let reporter = ProgressReporter::spawn(progress.clone());
+    let record_budget = args.max_records.map(|_| Arc::new(AtomicUsize::new(0)));
+
+    let shard_tasks: Vec<_> = shards
+        .iter()
+        .enumerate()
+        .map(|(shard_index, shard_path)| ShardTask {
+            shard_index,
+            shard_path: shard_path.clone(),
+        })
+        .collect();
+    let ingest_config = Arc::new(ShardIngestConfig {
+        snapshots_dir: snapshots_dir.clone(),
+        snapshot_max_documents: args.snapshot_max_documents,
+        max_records: args.max_records,
+        record_budget,
+        progress: progress.clone(),
+    });
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .context("failed to build ingest worker pool")?;
+
+    let shard_results = pool.install(|| {
+        shard_tasks
+            .par_iter()
+            .map(|task| ingest_aa_shard(task, &ingest_config))
+            .collect::<Result<Vec<_>>>()
+    });
+
+    progress.finish();
+    reporter.join();
+
+    let mut shard_results = shard_results?;
+    shard_results.sort_by(|left, right| left.shard_index.cmp(&right.shard_index));
+
     let mut stats = CorpusStats::default();
-
-    'outer: for shard in &shards {
-        let file_stats = crate::extract::stream_records(shard, |record| {
-            if args
-                .max_records
-                .is_some_and(|limit| stats.document_count >= limit)
-            {
-                return Ok(false);
-            }
-
-            let document = NormalizedDocument::from_aa_record(record);
-            stats.document_count += 1;
-            stats.identifier_count += document.identifiers.len();
-            writer.write_document(&document)?;
-
-            Ok(args
-                .max_records
-                .is_none_or(|limit| stats.document_count < limit))
-        })?;
-
-        stats.input_record_count += file_stats.records;
-
-        if args
-            .max_records
-            .is_some_and(|limit| stats.document_count >= limit)
-        {
-            break 'outer;
-        }
+    let mut snapshots = Vec::new();
+    for result in shard_results {
+        stats.document_count += result.stats.document_count;
+        stats.identifier_count += result.stats.identifier_count;
+        stats.input_record_count += result.stats.input_record_count;
+        stats.dropped_record_count += result.stats.dropped_record_count;
+        stats.warning_count += result.stats.warning_count;
+        snapshots.extend(result.snapshots);
     }
-
-    let snapshots = writer.finish()?;
 
     let manifest = CorpusGenerationManifest {
         manifest_kind: "corpus_generation".to_string(),
@@ -201,6 +239,93 @@ fn run_aa(args: AaIngestArgs) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn ingest_aa_shard(task: &ShardTask, config: &ShardIngestConfig) -> Result<ShardIngestResult> {
+    let mut writer = ShardSnapshotWriter::new(
+        &config.snapshots_dir,
+        task.shard_index,
+        config.snapshot_max_documents,
+    )?;
+    let mut stats = CorpusStats::default();
+    let mut progress_documents = 0usize;
+    let mut progress_identifiers = 0usize;
+
+    crate::extract::stream_records(&task.shard_path, |record| {
+        let continue_after_write = if let Some(limit) = config.max_records {
+            let Some(continue_after_write) = reserve_document_slot(
+                config
+                    .record_budget
+                    .as_deref()
+                    .context("missing shared record budget")?,
+                limit,
+            ) else {
+                return Ok(false);
+            };
+            continue_after_write
+        } else {
+            true
+        };
+
+        let document = NormalizedDocument::from_aa_record(record);
+        let identifier_count = document.identifiers.len();
+        writer.write_document(&document)?;
+
+        stats.document_count += 1;
+        stats.identifier_count += identifier_count;
+        stats.input_record_count += 1;
+
+        progress_documents += 1;
+        progress_identifiers += identifier_count;
+        if progress_documents >= PROGRESS_BATCH_SIZE {
+            config
+                .progress
+                .add_counts(progress_documents, progress_identifiers);
+            progress_documents = 0;
+            progress_identifiers = 0;
+        }
+
+        Ok(continue_after_write)
+    })?;
+
+    if progress_documents > 0 || progress_identifiers > 0 {
+        config
+            .progress
+            .add_counts(progress_documents, progress_identifiers);
+    }
+    config.progress.mark_shard_complete();
+
+    Ok(ShardIngestResult {
+        shard_index: task.shard_index,
+        stats,
+        snapshots: writer.finish()?,
+    })
+}
+
+fn default_job_count() -> usize {
+    thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+}
+
+fn reserve_document_slot(counter: &AtomicUsize, limit: usize) -> Option<bool> {
+    let mut current = counter.load(Ordering::Relaxed);
+
+    loop {
+        if current >= limit {
+            return None;
+        }
+
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(current + 1 < limit),
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -283,33 +408,50 @@ struct SnapshotEntry {
     sha256: Option<String>,
 }
 
-struct SnapshotSetWriter {
+#[derive(Debug, Clone)]
+struct ShardTask {
+    shard_index: usize,
+    shard_path: PathBuf,
+}
+
+struct ShardIngestConfig {
     snapshots_dir: PathBuf,
-    max_documents: usize,
-    current_index: usize,
-    current_documents: usize,
-    current_rel_path: String,
-    current_writer: BufWriter<File>,
+    snapshot_max_documents: usize,
+    max_records: Option<usize>,
+    record_budget: Option<Arc<AtomicUsize>>,
+    progress: Arc<ProgressState>,
+}
+
+struct ShardIngestResult {
+    shard_index: usize,
+    stats: CorpusStats,
     snapshots: Vec<SnapshotEntry>,
 }
 
-impl SnapshotSetWriter {
-    fn new(snapshots_dir: &Path, max_documents: usize) -> Result<Self> {
-        let current_index = 0;
-        let current_rel_path = snapshot_rel_path(current_index);
-        let current_path = snapshots_dir.join(format!("part-{current_index:05}.ndjson"));
-        let current_writer = BufWriter::new(
-            File::create(&current_path)
-                .with_context(|| format!("failed to create {}", current_path.display()))?,
-        );
+struct ShardSnapshotWriter {
+    snapshots_dir: PathBuf,
+    shard_index: usize,
+    max_documents: usize,
+    current_part_index: usize,
+    current_documents: usize,
+    current_rel_path: String,
+    current_writer: Option<BufWriter<File>>,
+    snapshots: Vec<SnapshotEntry>,
+}
+
+impl ShardSnapshotWriter {
+    fn new(snapshots_dir: &Path, shard_index: usize, max_documents: usize) -> Result<Self> {
+        let current_part_index = 0;
+        let current_rel_path = snapshot_rel_path(shard_index, current_part_index);
 
         Ok(Self {
             snapshots_dir: snapshots_dir.to_path_buf(),
+            shard_index,
             max_documents,
-            current_index,
+            current_part_index,
             current_documents: 0,
             current_rel_path,
-            current_writer,
+            current_writer: None,
             snapshots: Vec::new(),
         })
     }
@@ -319,14 +461,17 @@ impl SnapshotSetWriter {
             self.rotate()?;
         }
 
-        serde_json::to_writer(&mut self.current_writer, document)?;
-        self.current_writer.write_all(b"\n")?;
+        let writer = self.current_writer()?;
+        serde_json::to_writer(&mut *writer, document)?;
+        writer.write_all(b"\n")?;
         self.current_documents += 1;
         Ok(())
     }
 
     fn finish(mut self) -> Result<Vec<SnapshotEntry>> {
-        self.current_writer.flush()?;
+        if let Some(writer) = self.current_writer.as_mut() {
+            writer.flush()?;
+        }
 
         if self.current_documents > 0 {
             self.snapshots.push(SnapshotEntry {
@@ -342,7 +487,9 @@ impl SnapshotSetWriter {
     }
 
     fn rotate(&mut self) -> Result<()> {
-        self.current_writer.flush()?;
+        if let Some(writer) = self.current_writer.as_mut() {
+            writer.flush()?;
+        }
         self.snapshots.push(SnapshotEntry {
             path: self.current_rel_path.clone(),
             format: "ndjson".to_string(),
@@ -351,22 +498,146 @@ impl SnapshotSetWriter {
             sha256: None,
         });
 
-        self.current_index += 1;
+        self.current_part_index += 1;
         self.current_documents = 0;
-        self.current_rel_path = snapshot_rel_path(self.current_index);
-        let next_path = self
-            .snapshots_dir
-            .join(format!("part-{:05}.ndjson", self.current_index));
-        self.current_writer = BufWriter::new(
-            File::create(&next_path)
-                .with_context(|| format!("failed to create {}", next_path.display()))?,
-        );
+        self.current_rel_path = snapshot_rel_path(self.shard_index, self.current_part_index);
+        self.current_writer = None;
         Ok(())
+    }
+
+    fn current_writer(&mut self) -> Result<&mut BufWriter<File>> {
+        if self.current_writer.is_none() {
+            let current_path = self.snapshots_dir.join(snapshot_file_name(
+                self.shard_index,
+                self.current_part_index,
+            ));
+            self.current_writer = Some(BufWriter::with_capacity(
+                SNAPSHOT_WRITER_CAPACITY_BYTES,
+                File::create(&current_path)
+                    .with_context(|| format!("failed to create {}", current_path.display()))?,
+            ));
+        }
+
+        Ok(self.current_writer.as_mut().expect("writer initialized"))
     }
 }
 
-fn snapshot_rel_path(index: usize) -> String {
-    format!("snapshots/part-{index:05}.ndjson")
+fn snapshot_file_name(shard_index: usize, part_index: usize) -> String {
+    format!("shard-{shard_index:05}-part-{part_index:05}.ndjson")
+}
+
+fn snapshot_rel_path(shard_index: usize, part_index: usize) -> String {
+    format!("snapshots/{}", snapshot_file_name(shard_index, part_index))
+}
+
+struct ProgressState {
+    total_shards: usize,
+    completed_shards: AtomicUsize,
+    document_count: AtomicUsize,
+    identifier_count: AtomicUsize,
+    finished: AtomicBool,
+    started_at: Instant,
+}
+
+impl ProgressState {
+    fn new(total_shards: usize) -> Self {
+        Self {
+            total_shards,
+            completed_shards: AtomicUsize::new(0),
+            document_count: AtomicUsize::new(0),
+            identifier_count: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn add_counts(&self, documents: usize, identifiers: usize) {
+        self.document_count.fetch_add(documents, Ordering::Relaxed);
+        self.identifier_count
+            .fetch_add(identifiers, Ordering::Relaxed);
+    }
+
+    fn mark_shard_complete(&self) {
+        self.completed_shards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+    }
+}
+
+struct ProgressReporter {
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn spawn(progress: Arc<ProgressState>) -> Self {
+        let handle = thread::spawn(move || {
+            let mut last_completed = 0usize;
+            let mut last_documents = 0usize;
+            let mut last_identifiers = 0usize;
+
+            loop {
+                thread::park_timeout(PROGRESS_INTERVAL);
+
+                let completed = progress.completed_shards.load(Ordering::Relaxed);
+                let documents = progress.document_count.load(Ordering::Relaxed);
+                let identifiers = progress.identifier_count.load(Ordering::Relaxed);
+                let finished = progress.finished.load(Ordering::Relaxed);
+
+                if finished
+                    || completed != last_completed
+                    || documents != last_documents
+                    || identifiers != last_identifiers
+                {
+                    let elapsed = progress.started_at.elapsed();
+                    let rate = documents as f64 / elapsed.as_secs_f64().max(0.001);
+                    eprintln!(
+                        "ingest progress: shards={}/{} docs={} ids={} rate={:.0} docs/s elapsed={}",
+                        completed,
+                        progress.total_shards,
+                        documents,
+                        identifiers,
+                        rate,
+                        format_elapsed(elapsed),
+                    );
+                    last_completed = completed;
+                    last_documents = documents;
+                    last_identifiers = identifiers;
+                }
+
+                if finished {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m{seconds:02}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
@@ -466,6 +737,7 @@ mod tests {
             use_after_ingest: true,
             max_shards: None,
             max_records: None,
+            jobs: Some(1),
             snapshot_max_documents: 10,
         })
         .unwrap();
@@ -493,8 +765,8 @@ mod tests {
         let target = fs::read_link(&current).unwrap();
         assert_eq!(target, *generation);
 
-        let snapshot_text =
-            fs::read_to_string(generation.join("snapshots/part-00000.ndjson")).unwrap();
+        let snapshot_path = manifest["snapshots"][0]["path"].as_str().unwrap();
+        let snapshot_text = fs::read_to_string(generation.join(snapshot_path)).unwrap();
         let document: Value = serde_json::from_str(snapshot_text.lines().next().unwrap()).unwrap();
         assert_eq!(document["document_id"].as_str(), Some("aa:123"));
         assert_eq!(document["source"]["adapter"].as_str(), Some("aa"));
@@ -507,6 +779,72 @@ mod tests {
                 .as_array()
                 .map(|values| values.len()),
             Some(3)
+        );
+
+        let _ = fs::remove_dir_all(input_root);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn ingests_multiple_shards_with_stable_snapshot_order() {
+        let input_root = unique_temp_dir("input-multi");
+        let workspace_root = unique_temp_dir("workspace-multi");
+
+        for (index, record_id) in [(0, "123"), (1, "456")] {
+            let shard_path = input_root.join(format!("aarecords__{index}.json.gz"));
+            let line = serde_json::json!({
+                "_source": {
+                    "id": record_id,
+                    "search_only_fields": {
+                        "search_title": format!("Title {record_id}")
+                    },
+                    "file_unified_data": {
+                        "identifiers_unified": {}
+                    }
+                }
+            })
+            .to_string();
+
+            let file = fs::File::create(&shard_path).unwrap();
+            let mut encoder = GzEncoder::new(file, Compression::default());
+            writeln!(encoder, "{line}").unwrap();
+            encoder.finish().unwrap();
+        }
+
+        run_aa(AaIngestArgs {
+            input: input_root.clone(),
+            corpus: "library".into(),
+            workspace: Some(workspace_root.clone()),
+            use_after_ingest: false,
+            max_shards: None,
+            max_records: None,
+            jobs: Some(2),
+            snapshot_max_documents: 1,
+        })
+        .unwrap();
+
+        let generation = fs::read_dir(workspace_root.join("corpora/library/generations"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(generation.join("manifest.yaml")).unwrap())
+                .unwrap();
+
+        let snapshot_paths: Vec<_> = manifest["snapshots"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            snapshot_paths,
+            vec![
+                "snapshots/shard-00000-part-00000.ndjson".to_string(),
+                "snapshots/shard-00001-part-00000.ndjson".to_string(),
+            ]
         );
 
         let _ = fs::remove_dir_all(input_root);

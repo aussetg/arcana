@@ -24,7 +24,7 @@ where
 {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let decoder = GzDecoder::new(file);
-    let mut reader = BufReader::new(decoder);
+    let mut reader = BufReader::with_capacity(1024 * 1024, decoder);
 
     let mut stats = FileStats::default();
     let mut line = Vec::new();
