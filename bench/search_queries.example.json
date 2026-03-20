@@ -3,27 +3,25 @@
   "cases": [
     {
       "name": "keyword_example",
-      "mode": "keyword",
-      "value": "large language models",
+      "query": "large language models",
       "limit": 10,
       "filters": {
         "language": "en",
         "extension": "pdf"
       },
-      "expected_any": [
-        "replace-with-aa-id"
+      "expected_any_document_ids": [
+        "replace-with-document-id"
       ],
-      "notes": "Replace this placeholder case with a real benchmark query."
+      "notes": "Replace this placeholder case with a real benchmark query. Use raw search strings, then fill document ids from the report top_hits."
     },
     {
       "name": "isbn_example",
-      "mode": "isbn",
-      "value": "9780131103627",
+      "query": "isbn:9780131103627",
       "limit": 5,
-      "expected_any": [
-        "replace-with-aa-id"
+      "expected_any_document_ids": [
+        "replace-with-document-id"
       ],
-      "notes": "Exact lookup example. Add real expected AA IDs once the corpus is curated."
+      "notes": "Exact lookup example. Add real expected document ids once the corpus is curated."
     }
   ]
 }

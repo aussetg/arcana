@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Args;
 
-use crate::output::search::{SearchQueryMode, SearchReport};
+use crate::output::search::SearchReport;
+use crate::query::{SearchFilters, SearchQueryMode, SearchSelection, resolve_search_selection};
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
@@ -70,8 +71,8 @@ fn run_inner(args: SearchArgs) -> Result<()> {
         bail!("--index must not be empty");
     }
 
-    let selection = resolve_query_selection(args.query, args.isbn, args.doi, args.md5)?;
-    let filters = crate::query::SearchFilters {
+    let selection = resolve_search_selection(args.query, args.isbn, args.doi, args.md5)?;
+    let filters = SearchFilters {
         language: args.language,
         extension: args.extension,
         year: args.year,
@@ -90,12 +91,12 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     let index_dir = index_generation_dir.join("index");
 
     let (query_mode, query_text, results) = match selection {
-        QuerySelection::Keyword(query) => (
+        SearchSelection::Keyword(query) => (
             SearchQueryMode::Keyword,
             query.clone(),
             crate::index::search_document_lexical_index(&index_dir, &query, &filters)?,
         ),
-        QuerySelection::Exact { mode, kinds, value } => (
+        SearchSelection::Exact { mode, kinds, value } => (
             mode,
             value.clone(),
             crate::index::search_document_lexical_exact(&index_dir, kinds, &value, &filters)?,
@@ -141,106 +142,4 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-enum QuerySelection {
-    Keyword(String),
-    Exact {
-        mode: SearchQueryMode,
-        kinds: &'static [&'static str],
-        value: String,
-    },
-}
-
-fn resolve_query_selection(
-    query: Option<String>,
-    isbn: Option<String>,
-    doi: Option<String>,
-    md5: Option<String>,
-) -> Result<QuerySelection> {
-    let explicit_count =
-        usize::from(isbn.is_some()) + usize::from(doi.is_some()) + usize::from(md5.is_some());
-
-    if explicit_count > 1 {
-        bail!("use only one of QUERY, --isbn, --doi, or --md5 at a time");
-    }
-    if explicit_count > 0 && query.is_some() {
-        bail!("use only one of QUERY, --isbn, --doi, or --md5 at a time");
-    }
-
-    if let Some(value) = isbn {
-        return exact_selection(
-            SearchQueryMode::Isbn,
-            &["isbn10", "isbn13"],
-            value,
-            "--isbn",
-        );
-    }
-    if let Some(value) = doi {
-        return exact_selection(SearchQueryMode::Doi, &["doi"], value, "--doi");
-    }
-    if let Some(value) = md5 {
-        return exact_selection(SearchQueryMode::Md5, &["md5"], value, "--md5");
-    }
-
-    let query = query.context("provide a keyword query or one exact lookup flag")?;
-    let query = query.trim();
-    if query.is_empty() {
-        bail!("QUERY must not be empty");
-    }
-
-    if let Some(selection) = parse_prefixed_query(query)? {
-        return Ok(selection);
-    }
-
-    Ok(QuerySelection::Keyword(query.to_string()))
-}
-
-fn exact_selection(
-    mode: SearchQueryMode,
-    kinds: &'static [&'static str],
-    value: String,
-    flag: &str,
-) -> Result<QuerySelection> {
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("{flag} must not be empty");
-    }
-
-    Ok(QuerySelection::Exact {
-        mode,
-        kinds,
-        value: value.to_string(),
-    })
-}
-
-fn parse_prefixed_query(query: &str) -> Result<Option<QuerySelection>> {
-    let Some((kind, value)) = query.split_once(':') else {
-        return Ok(None);
-    };
-
-    let value = value.trim().to_string();
-    let selection = match kind.to_ascii_lowercase().as_str() {
-        "isbn" => Some(exact_selection(
-            SearchQueryMode::Isbn,
-            &["isbn10", "isbn13"],
-            value,
-            "isbn:",
-        )?),
-        "doi" => Some(exact_selection(
-            SearchQueryMode::Doi,
-            &["doi"],
-            value,
-            "doi:",
-        )?),
-        "md5" => Some(exact_selection(
-            SearchQueryMode::Md5,
-            &["md5"],
-            value,
-            "md5:",
-        )?),
-        _ => None,
-    };
-
-    Ok(selection)
 }

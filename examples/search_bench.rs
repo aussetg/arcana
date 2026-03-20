@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use arcana::config::compact_tilde_path;
 use arcana::model::SearchResult;
-use arcana::query::SearchFilters;
+use arcana::query::{SearchFilters, SearchQueryMode, SearchSelection, parse_search_query};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
@@ -15,14 +15,12 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     workspace: Option<PathBuf>,
 
-    #[arg(long, default_value = "library")]
-    corpus: String,
-
-    #[arg(long, default_value = "tantivy")]
-    engine: String,
-
-    #[arg(long, default_value = "document_lexical")]
-    kind: String,
+    #[arg(
+        long,
+        value_name = "GENERATION",
+        help = "Index generation id or path (defaults to workspace current index)"
+    )]
+    index: Option<String>,
 
     #[arg(long, value_name = "PATH")]
     queries: PathBuf,
@@ -55,25 +53,15 @@ struct QueryCorpus {
 #[derive(Debug, Deserialize)]
 struct QueryCase {
     name: String,
-    mode: QueryMode,
-    value: String,
+    query: String,
     #[serde(default)]
     filters: QueryFilters,
     #[serde(default = "default_limit")]
     limit: usize,
     #[serde(default)]
-    expected_any: Vec<String>,
+    expected_any_document_ids: Vec<String>,
     #[serde(default)]
     notes: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
-#[serde(rename_all = "snake_case")]
-enum QueryMode {
-    Keyword,
-    Isbn,
-    Doi,
-    Md5,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -100,6 +88,14 @@ struct BenchReport {
 struct BenchTargetReport {
     mode: &'static str,
     label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpus: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,17 +110,27 @@ struct BenchTotals {
 #[derive(Debug, Serialize)]
 struct CaseReport {
     name: String,
-    mode: QueryMode,
-    value: String,
+    query_mode: SearchQueryMode,
+    query: String,
     limit: usize,
     result_count: usize,
-    top_aa_ids: Vec<String>,
-    expected_any: Vec<String>,
+    top_hits: Vec<TopHitReport>,
+    expected_any_document_ids: Vec<String>,
     best_expected_rank: Option<usize>,
     hits: BTreeMap<String, bool>,
     latency_ms: LatencyStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TopHitReport {
+    document_id: String,
+    aa_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,6 +152,10 @@ struct LatencyStats {
 struct SearchTarget {
     index_dir: PathBuf,
     label: String,
+    generation_id: Option<String>,
+    corpus: Option<String>,
+    engine: Option<String>,
+    kind: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -176,7 +186,7 @@ fn main() -> Result<()> {
         bail!("unsupported query corpus version: {}", corpus.version);
     }
 
-    let target = open_target(args.workspace, &args.corpus, &args.engine, &args.kind)?;
+    let target = open_target(args.workspace, args.index.as_deref())?;
 
     let mut case_reports = Vec::with_capacity(corpus.cases.len());
     let mut all_latencies = Vec::new();
@@ -188,8 +198,17 @@ fn main() -> Result<()> {
             bail!("case `{}` has limit=0", case.name);
         }
 
+        let selection = parse_search_query(&case.query)
+            .with_context(|| format!("case `{}` has an invalid query", case.name))?;
+        let filters = SearchFilters {
+            language: case.filters.language.clone(),
+            extension: case.filters.extension.clone(),
+            year: case.filters.year,
+            limit: case.limit,
+        };
+
         for _ in 0..args.warmup {
-            let _ = execute_case(&target, &case)?;
+            let _ = execute_case(&target, &selection, &filters)?;
         }
 
         let mut durations = Vec::with_capacity(args.repeats);
@@ -197,7 +216,7 @@ fn main() -> Result<()> {
 
         for _ in 0..args.repeats {
             let started_at = Instant::now();
-            let results = execute_case(&target, &case)?;
+            let results = execute_case(&target, &selection, &filters)?;
             durations.push(started_at.elapsed());
             final_results = Some(results);
         }
@@ -205,7 +224,11 @@ fn main() -> Result<()> {
         let results = final_results.expect("timed repeats must produce results");
         all_latencies.extend(durations.iter().copied());
 
-        let expected_set = case.expected_any.iter().cloned().collect::<BTreeSet<_>>();
+        let expected_set = case
+            .expected_any_document_ids
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let best_expected_rank = if expected_set.is_empty() {
             None
         } else {
@@ -224,16 +247,12 @@ fn main() -> Result<()> {
 
         case_reports.push(CaseReport {
             name: case.name,
-            mode: case.mode,
-            value: case.value,
+            query_mode: selection.mode(),
+            query: case.query,
             limit: case.limit,
             result_count: results.len(),
-            top_aa_ids: results
-                .iter()
-                .take(10)
-                .map(|result| result.aa_id.clone())
-                .collect(),
-            expected_any: case.expected_any,
+            top_hits: results.iter().take(10).map(top_hit_report).collect(),
+            expected_any_document_ids: case.expected_any_document_ids,
             best_expected_rank,
             hits,
             latency_ms: latency_stats_ms(&durations),
@@ -259,6 +278,10 @@ fn main() -> Result<()> {
         target: BenchTargetReport {
             mode: "tantivy_workspace",
             label: target.label.clone(),
+            generation_id: target.generation_id.clone(),
+            corpus: target.corpus.clone(),
+            engine: target.engine.clone(),
+            kind: target.kind.clone(),
         },
         query_path: args.queries.display().to_string(),
         repeats: args.repeats,
@@ -285,7 +308,7 @@ fn main() -> Result<()> {
         let missed = report
             .cases
             .iter()
-            .filter(|case| !case.expected_any.is_empty())
+            .filter(|case| !case.expected_any_document_ids.is_empty())
             .any(|case| !case.hits[&format!("hit@{largest_k}")]);
         if missed {
             bail!("one or more quality cases missed hit@{largest_k}");
@@ -295,78 +318,78 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_target(
-    workspace: Option<PathBuf>,
-    corpus: &str,
-    engine: &str,
-    kind: &str,
-) -> Result<SearchTarget> {
+fn open_target(workspace: Option<PathBuf>, index: Option<&str>) -> Result<SearchTarget> {
     let workspace = workspace.unwrap_or(arcana::workspace::default_workspace_path()?);
-    let current_path = arcana::workspace::index_current_path(&workspace, corpus, engine, kind);
-    let generation_dir = fs::read_link(&current_path).with_context(|| {
-        format!(
-            "failed to resolve active index generation at {}",
-            current_path.display()
-        )
-    })?;
+    let generation_dir = if let Some(index) = index {
+        arcana::workspace::resolve_index_generation(&workspace, index)?
+    } else {
+        arcana::workspace::resolve_workspace_current_index_dir(&workspace)?
+    };
+
     let index_dir = generation_dir.join("index");
     if !index_dir.exists() {
-        bail!(
-            "active index directory does not exist: {}",
-            index_dir.display()
-        );
+        bail!("index directory does not exist: {}", index_dir.display());
     }
+
+    let located = arcana::workspace::locate_index_generation_dir(&workspace, &generation_dir);
+    let label = if let Some(located) = located.as_ref() {
+        format!(
+            "workspace={} index={} corpus={} engine={} kind={}",
+            compact_tilde_path(&workspace),
+            located.generation_id,
+            located.corpus,
+            located.engine,
+            located.kind,
+        )
+    } else {
+        format!(
+            "workspace={} index={}",
+            compact_tilde_path(&workspace),
+            compact_tilde_path(&generation_dir),
+        )
+    };
 
     Ok(SearchTarget {
         index_dir,
-        label: format!(
-            "workspace={} corpus={} engine={} kind={}",
-            compact_tilde_path(&workspace),
-            corpus,
-            engine,
-            kind
-        ),
+        label,
+        generation_id: located
+            .as_ref()
+            .map(|located| located.generation_id.clone()),
+        corpus: located.as_ref().map(|located| located.corpus.clone()),
+        engine: located.as_ref().map(|located| located.engine.clone()),
+        kind: located.as_ref().map(|located| located.kind.clone()),
     })
 }
 
-fn execute_case(target: &SearchTarget, case: &QueryCase) -> Result<Vec<SearchResult>> {
-    let filters = SearchFilters {
-        language: case.filters.language.clone(),
-        extension: case.filters.extension.clone(),
-        year: case.filters.year,
-        limit: case.limit,
-    };
-
-    match case.mode {
-        QueryMode::Keyword => {
-            arcana::index::search_document_lexical_index(&target.index_dir, &case.value, &filters)
+fn execute_case(
+    target: &SearchTarget,
+    selection: &SearchSelection,
+    filters: &SearchFilters,
+) -> Result<Vec<SearchResult>> {
+    match selection {
+        SearchSelection::Keyword(query) => {
+            arcana::index::search_document_lexical_index(&target.index_dir, query, filters)
         }
-        QueryMode::Isbn => arcana::index::search_document_lexical_exact(
-            &target.index_dir,
-            &["isbn10", "isbn13"],
-            &case.value,
-            &filters,
-        ),
-        QueryMode::Doi => arcana::index::search_document_lexical_exact(
-            &target.index_dir,
-            &["doi"],
-            &case.value,
-            &filters,
-        ),
-        QueryMode::Md5 => arcana::index::search_document_lexical_exact(
-            &target.index_dir,
-            &["md5"],
-            &case.value,
-            &filters,
-        ),
+        SearchSelection::Exact { kinds, value, .. } => {
+            arcana::index::search_document_lexical_exact(&target.index_dir, kinds, value, filters)
+        }
     }
 }
 
 fn best_rank(results: &[SearchResult], expected: &BTreeSet<String>) -> Option<usize> {
     results
         .iter()
-        .position(|result| expected.contains(&result.aa_id))
+        .position(|result| expected.contains(&result.document_id))
         .map(|index| index + 1)
+}
+
+fn top_hit_report(result: &SearchResult) -> TopHitReport {
+    TopHitReport {
+        document_id: result.document_id.clone(),
+        aa_id: result.aa_id.clone(),
+        title: result.title.clone(),
+        author: result.author.clone(),
+    }
 }
 
 fn latency_stats_ms(durations: &[Duration]) -> LatencyStats {
@@ -434,7 +457,7 @@ fn print_text_report(report: &BenchReport) {
 
     println!();
     for case in &report.cases {
-        let quality = if case.expected_any.is_empty() {
+        let quality = if case.expected_any_document_ids.is_empty() {
             "quality=n/a".to_string()
         } else if let Some(rank) = case.best_expected_rank {
             format!("best_rank={rank}")
@@ -443,23 +466,32 @@ fn print_text_report(report: &BenchReport) {
         };
 
         println!(
-            "- {} [{}] results={} {} latency_mean={:.3}ms p95={:.3}ms top={}",
+            "- {} [{}] query={:?} results={} {} latency_mean={:.3}ms p95={:.3}ms top={}",
             case.name,
-            mode_name(case.mode),
+            mode_name(case.query_mode),
+            case.query,
             case.result_count,
             quality,
             case.latency_ms.mean,
             case.latency_ms.p95,
-            case.top_aa_ids.join(","),
+            top_hit_labels(&case.top_hits),
         );
     }
 }
 
-fn mode_name(mode: QueryMode) -> &'static str {
+fn top_hit_labels(top_hits: &[TopHitReport]) -> String {
+    top_hits
+        .iter()
+        .map(|hit| hit.document_id.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn mode_name(mode: SearchQueryMode) -> &'static str {
     match mode {
-        QueryMode::Keyword => "keyword",
-        QueryMode::Isbn => "isbn",
-        QueryMode::Doi => "doi",
-        QueryMode::Md5 => "md5",
+        SearchQueryMode::Keyword => "keyword",
+        SearchQueryMode::Isbn => "isbn",
+        SearchQueryMode::Doi => "doi",
+        SearchQueryMode::Md5 => "md5",
     }
 }

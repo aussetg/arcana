@@ -1,7 +1,7 @@
 use crate::corpus::NormalizedDocument;
 use crate::model::SearchResult;
 use crate::output::report::{REPORT_VERSION, print_json as print_report_json};
-use crate::query::SearchFilters;
+use crate::query::{SearchFilters, SearchQueryMode};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,15 +22,6 @@ pub struct SearchRequest {
     pub mode: SearchQueryMode,
     pub value: String,
     pub filters: SearchReportFilters,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchQueryMode {
-    Keyword,
-    Isbn,
-    Doi,
-    Md5,
 }
 
 #[derive(Debug, Clone, Serialize)]

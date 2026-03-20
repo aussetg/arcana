@@ -10,7 +10,7 @@ It is intentionally split across the user's two real use cases:
 ## Current status
 
 - `bench/search_queries.json` is a **v0 seed corpus**.
-- Most cases currently have `expected_any: []`.
+- Most cases currently have `expected_any_document_ids: []`.
 - That means the runner can already time the queries, but quality scoring still needs curation.
 
 ## Buckets
@@ -21,9 +21,9 @@ These are the best place to start because they are easiest to judge.
 
 Planned curation flow:
 
-1. run each query against the current good DB
+1. run each query against the current good index
 2. inspect the top results
-3. record acceptable `aa_id` values in `expected_any`
+3. record acceptable `document_id` values in `expected_any_document_ids`
 4. keep only stable, meaningful cases
 
 This bucket should eventually include:
@@ -44,18 +44,18 @@ For now they mostly encode:
 
 Planned curation flow:
 
-1. run the query on a baseline DB
+1. run the query on a baseline index
 2. inspect top-k results
 3. decide whether the query is useful as a benchmark case
 4. later add either:
-   - curated `expected_any` lists, or
+   - curated `expected_any_document_ids` lists, or
    - a separate LLM-assisted judging workflow
 
 ## How we should iterate
 
 ### Phase 1 — known-item stabilization
 
-Start by filling `expected_any` for the known-item bucket.
+Start by filling `expected_any_document_ids` for the known-item bucket.
 
 This gives a reliable relevance floor before we touch FTS content.
 
@@ -70,7 +70,7 @@ Review each subject query manually and decide:
 
 ### Phase 3 — LLM-assisted judging
 
-Once the subject cases are stable enough, use an LLM-as-a-judge workflow to compare result sets across DB variants.
+Once the subject cases are stable enough, use an LLM-as-a-judge workflow to compare result sets across index variants.
 
 Suggested judging prompt shape later:
 

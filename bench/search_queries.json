@@ -3,337 +3,300 @@
   "cases": [
     {
       "name": "known_item__n_of_1_trials__title",
-      "mode": "keyword",
-      "value": "the essential guide to n-of-1 trials in health",
+      "query": "the essential guide to n-of-1 trials in health",
       "limit": 10,
-      "expected_any": [],
-      "notes": "Known-item easy. Target book: The Essential Guide to N-of-1 Trials in Health. Fill expected AA IDs after lookup."
+      "expected_any_document_ids": [],
+      "notes": "Known-item easy. Target book: The Essential Guide to N-of-1 Trials in Health. Fill expected document ids after lookup."
     },
     {
       "name": "known_item__python_workout__title",
-      "mode": "keyword",
-      "value": "python workout second edition",
+      "query": "python workout second edition",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Python Workout, Second Edition."
     },
     {
       "name": "known_item__rust_in_action__title",
-      "mode": "keyword",
-      "value": "rust in action",
+      "query": "rust in action",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Rust in Action."
     },
     {
       "name": "known_item__build_llm__title",
-      "mode": "keyword",
-      "value": "build a large language model from scratch",
+      "query": "build a large language model from scratch",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Build a Large Language Model (From Scratch)."
     },
     {
       "name": "known_item__build_reasoning__title",
-      "mode": "keyword",
-      "value": "build a reasoning model from scratch",
+      "query": "build a reasoning model from scratch",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Build a Reasoning Model (From Scratch)."
     },
     {
       "name": "known_item__foundation_models_forecasting__title",
-      "mode": "keyword",
-      "value": "time series forecasting using foundation models",
+      "query": "time series forecasting using foundation models",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Time Series Forecasting Using Foundation Models."
     },
     {
       "name": "known_item__rlhf_book__title",
-      "mode": "keyword",
-      "value": "the rlhf book",
+      "query": "the rlhf book",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: The RLHF Book."
     },
     {
       "name": "known_item__ai_powered_search__title",
-      "mode": "keyword",
-      "value": "ai-powered search",
+      "query": "ai-powered search",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: AI-Powered Search."
     },
     {
       "name": "known_item__julia_for_data_analysis__title",
-      "mode": "keyword",
-      "value": "julia for data analysis",
+      "query": "julia for data analysis",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Julia for Data Analysis."
     },
     {
       "name": "known_item__just_use_postgres__title",
-      "mode": "keyword",
-      "value": "just use postgres",
+      "query": "just use postgres",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Just Use Postgres!."
     },
     {
       "name": "known_item__statistical_rethinking__title",
-      "mode": "keyword",
-      "value": "statistical rethinking second edition",
+      "query": "statistical rethinking second edition",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Statistical Rethinking, 2nd edition."
     },
     {
       "name": "known_item__art_of_postgresql__title",
-      "mode": "keyword",
-      "value": "the art of postgresql second edition",
+      "query": "the art of postgresql second edition",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: The Art of PostgreSQL, 2nd Ed."
     },
     {
       "name": "known_item__causal_inference__title",
-      "mode": "keyword",
-      "value": "elements of causal inference foundations and learning algorithms",
+      "query": "elements of causal inference foundations and learning algorithms",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: Elements of Causal Inference."
     },
     {
       "name": "known_item__high_dimensional_statistics__title",
-      "mode": "keyword",
-      "value": "high-dimensional statistics a non-asymptotic viewpoint",
+      "query": "high-dimensional statistics a non-asymptotic viewpoint",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item easy. Target book: High-Dimensional Statistics: A Non-Asymptotic Viewpoint."
     },
     {
       "name": "known_item__n_of_1_trials__author_variant",
-      "mode": "keyword",
-      "value": "nikles n-of-1 trials",
+      "query": "nikles n-of-1 trials",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: The Essential Guide to N-of-1 Trials in Health."
     },
     {
       "name": "known_item__python_workout__author_variant",
-      "mode": "keyword",
-      "value": "python workout lerner",
+      "query": "python workout lerner",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Distinctive title plus author surname."
     },
     {
       "name": "known_item__build_llm__author_variant",
-      "mode": "keyword",
-      "value": "raschka large language model",
+      "query": "raschka large language model",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Title compressed to distinctive concept plus author surname."
     },
     {
       "name": "known_item__build_reasoning__author_variant",
-      "mode": "keyword",
-      "value": "raschka reasoning model",
+      "query": "raschka reasoning model",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder."
     },
     {
       "name": "known_item__rlhf_book__author_variant",
-      "mode": "keyword",
-      "value": "rlhf book lambert",
+      "query": "rlhf book lambert",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder."
     },
     {
       "name": "known_item__ai_powered_search__author_variant",
-      "mode": "keyword",
-      "value": "turnbull ai search",
+      "query": "turnbull ai search",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: AI-Powered Search."
     },
     {
       "name": "known_item__art_of_postgresql__author_variant",
-      "mode": "keyword",
-      "value": "postgresql fontaine",
+      "query": "postgresql fontaine",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: The Art of PostgreSQL."
     },
     {
       "name": "known_item__causal_inference__author_variant",
-      "mode": "keyword",
-      "value": "causal inference peters",
+      "query": "causal inference peters",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: Elements of Causal Inference."
     },
     {
       "name": "known_item__calculus__author_variant",
-      "mode": "keyword",
-      "value": "spivak calculus",
+      "query": "spivak calculus",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: Calculus by Michael Spivak."
     },
     {
       "name": "known_item__category_theory__author_variant",
-      "mode": "keyword",
-      "value": "spivak category theory sciences",
+      "query": "spivak category theory sciences",
       "limit": 10,
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Known-item harder. Target book: Category Theory for the Sciences by David I. Spivak."
     },
     {
       "name": "subject__n_of_1_trials",
-      "mode": "keyword",
-      "value": "n-of-1 trials",
+      "query": "n-of-1 trials",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize books or strong practical resources on N-of-1 trials, personalized trials, and clinical trial methodology."
     },
     {
       "name": "subject__python_practice",
-      "mode": "keyword",
-      "value": "python practice exercises",
+      "query": "python practice exercises",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize practical hands-on Python learning resources, ideally books with exercises."
     },
     {
       "name": "subject__rust_systems_programming",
-      "mode": "keyword",
-      "value": "rust systems programming",
+      "query": "rust systems programming",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize books or deep practical references on Rust for systems programming."
     },
     {
       "name": "subject__llm_engineering",
-      "mode": "keyword",
-      "value": "large language model engineering from scratch",
+      "query": "large language model engineering from scratch",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize practical implementation-oriented resources, not only research papers."
     },
     {
       "name": "subject__reasoning_models",
-      "mode": "keyword",
-      "value": "reasoning models chain of thought",
+      "query": "reasoning models chain of thought",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should surface resources about reasoning-capable LLMs, inference-time reasoning, and related practical guides."
     },
     {
       "name": "subject__rlhf",
-      "mode": "keyword",
-      "value": "reinforcement learning from human feedback",
+      "query": "reinforcement learning from human feedback",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should include strong RLHF resources: preference learning, reward modeling, policy optimization, and alignment."
     },
     {
       "name": "subject__ai_agents",
-      "mode": "keyword",
-      "value": "ai agents tools workflows",
+      "query": "ai agents tools workflows",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize practical agent-building resources, orchestration, tools, and workflows."
     },
     {
       "name": "subject__search_retrieval",
-      "mode": "keyword",
-      "value": "search retrieval ranking relevance",
+      "query": "search retrieval ranking relevance",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize books and strong resources on retrieval, ranking, and search systems."
     },
     {
       "name": "subject__julia_data_analysis",
-      "mode": "keyword",
-      "value": "julia data analysis",
+      "query": "julia data analysis",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should prioritize Julia learning resources focused on data analysis and practical data work."
     },
     {
       "name": "subject__postgres",
-      "mode": "keyword",
-      "value": "postgres performance administration sql",
+      "query": "postgres performance administration sql",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize PostgreSQL practice, administration, internals, and performance tuning."
     },
     {
       "name": "subject__causal_inference",
-      "mode": "keyword",
-      "value": "causal inference textbook",
+      "query": "causal inference textbook",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should surface foundational books or strong references on causal inference and causal discovery."
     },
     {
       "name": "subject__high_dimensional_statistics",
-      "mode": "keyword",
-      "value": "high-dimensional statistics lasso sparsity",
+      "query": "high-dimensional statistics lasso sparsity",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should emphasize modern high-dimensional statistics resources, sparse modeling, and non-asymptotic viewpoints."
     },
     {
       "name": "subject__optimization",
-      "mode": "keyword",
-      "value": "optimization algorithms textbook",
+      "query": "optimization algorithms textbook",
       "limit": 10,
       "filters": {
         "language": "en"
       },
-      "expected_any": [],
+      "expected_any_document_ids": [],
       "notes": "Subject search. Good results should prioritize broadly useful optimization textbooks or practical algorithm references."
     }
   ]

@@ -12,15 +12,14 @@ Use a JSON file shaped like `search_queries.example.json`:
   "cases": [
     {
       "name": "keyword_example",
-      "mode": "keyword",
-      "value": "large language models",
+      "query": "large language models",
       "limit": 10,
       "filters": {
         "language": "en",
         "extension": "pdf",
         "year": 2024
       },
-      "expected_any": ["aa-id-1", "aa-id-2"],
+      "expected_any_document_ids": ["aa:aa-id-1", "aa:aa-id-2"],
       "notes": "Optional free-form note"
     }
   ]
@@ -32,14 +31,19 @@ Fields:
 - `version`: currently must be `1`
 - `cases`: list of benchmark queries
 - `name`: stable label used in reports
-- `mode`: one of `keyword`, `isbn`, `doi`, `md5`
-- `value`: search string or exact identifier value
+- `query`: raw search input, exactly like `arcana search ...`
 - `limit`: optional result limit, defaults to `10`
 - `filters`: optional `language`, `extension`, `year`
-- `expected_any`: optional list of acceptable `aa_id` hits for quality checks
+- `expected_any_document_ids`: optional list of acceptable `document_id` hits for quality checks
 - `notes`: optional annotation
 
-`expected_any` is used for hit@k scoring. A case with an empty `expected_any` list is still timed, but it does not count toward search-quality metrics.
+Use exact prefixes inside `query` when needed:
+
+- `isbn:9780131103627`
+- `doi:10.1000/example`
+- `md5:c84811df7468e86be9e2b9e325326fd0`
+
+`expected_any_document_ids` is used for hit@k scoring. A case with an empty expectation list is still timed, but it does not count toward search-quality metrics.
 
 ## Runner
 
@@ -48,29 +52,27 @@ Use the in-process Rust benchmark runner against the active Tantivy workspace in
 ```sh
 cargo run --release --example search_bench -- \
   --workspace /path/to/arcana-workspace \
-  --corpus library \
-  --engine tantivy \
-  --kind document_lexical \
   --queries bench/search_queries.example.json
 ```
 
 Useful flags:
 
+- `--index <GENERATION>` — run against a specific index generation instead of the workspace current index
 - `--repeats N` — timed repetitions per case, default `5`
 - `--warmup N` — untimed warmup runs per case, default `1`
 - `--hit-ks 1,3,5,10` — hit@k checkpoints to score
 - `--json` — emit machine-readable JSON output
 - `--fail-on-miss` — exit non-zero if any quality case misses the largest configured hit@k
 
-The runner resolves the active index generation once and executes all cases in-process. That makes it suitable for ranking iterations without polluting the numbers with per-query CLI startup overhead.
+The runner resolves the target index generation once and executes all cases in-process. That makes it suitable for ranking iterations without polluting the numbers with per-query CLI startup overhead.
 
-For workspace-backed Tantivy benchmarks, the runner resolves the active index generation via:
+By default it uses the workspace current index via:
 
 ```text
-<workspace>/indexes/<corpus>/<engine>/<kind>/current
+<workspace>/current-index
 ```
 
-and executes the same query corpus against that active index.
+or you can pin a specific generation with `--index idx_...`.
 
 ## Tiny reproducible fixture benchmark
 
@@ -93,9 +95,14 @@ Use the fixture benchmark as a regression check, not as the final evidence for a
 ## Suggested workflow
 
 1. Build and activate a Tantivy index generation.
-2. Run `search_bench` on the same curated query corpus.
-3. Compare:
+2. Add real cases using raw `query` strings that match how you actually use `arcana search`.
+3. Leave `expected_any_document_ids` empty while you are still curating.
+4. Run `search_bench --json` and inspect each case’s `top_hits`.
+5. Fill `expected_any_document_ids` with the acceptable `document_id` values.
+6. Re-run `search_bench` while tuning ranking.
+7. Compare:
    - hit@k
    - mean / p50 / p95 latency
    - per-case misses and rank shifts
-4. Only keep schema or ranking changes that preserve search quality while improving build or query performance.
+   - top-hit drift in `document_id` order
+8. Only keep schema or ranking changes that preserve search quality while improving build or query performance.
