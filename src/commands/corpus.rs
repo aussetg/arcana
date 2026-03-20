@@ -21,8 +21,11 @@ enum CorpusCommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct ListArgs {
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current corpus family)"
+    )]
+    pub corpus: Option<String>,
 
     #[arg(
         long,
@@ -34,14 +37,20 @@ pub struct ListArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ShowArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with_all = ["current", "latest"])]
     pub generation: Option<String>,
 
-    #[arg(long, conflicts_with = "generation")]
+    #[arg(long, conflicts_with_all = ["generation", "latest"])]
+    pub current: bool,
+
+    #[arg(long, conflicts_with_all = ["generation", "current"])]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current corpus family)"
+    )]
+    pub corpus: Option<String>,
 
     #[arg(
         long,
@@ -53,14 +62,17 @@ pub struct ShowArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct RmArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with = "latest")]
     pub generation: Option<String>,
 
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current corpus family)"
+    )]
+    pub corpus: Option<String>,
 
     #[arg(
         long,
@@ -72,14 +84,17 @@ pub struct RmArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct UseArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with = "latest")]
     pub generation: Option<String>,
 
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current corpus family)"
+    )]
+    pub corpus: Option<String>,
 
     #[arg(
         long,
@@ -99,19 +114,13 @@ pub fn run(args: CorpusArgs) -> Result<()> {
 }
 
 fn run_list(args: ListArgs) -> Result<()> {
-    if args.corpus.trim().is_empty() {
-        bail!("--corpus must not be empty");
-    }
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir = crate::workspace::corpus_generations_dir(&workspace, &args.corpus);
-    let active_path = fs::read_link(crate::workspace::corpus_current_path(
-        &workspace,
-        &args.corpus,
-    ))
-    .ok();
+    let corpus = resolve_corpus_name(&workspace, args.corpus.as_deref())?;
+    let generations_dir = crate::workspace::corpus_generations_dir(&workspace, &corpus);
+    let active_path =
+        fs::read_link(crate::workspace::corpus_current_path(&workspace, &corpus)).ok();
 
     if !generations_dir.exists() {
         println!("no corpus generations: {}", generations_dir.display());
@@ -164,27 +173,31 @@ fn run_list(args: ListArgs) -> Result<()> {
 }
 
 fn run_show(args: ShowArgs) -> Result<()> {
-    if args.corpus.trim().is_empty() {
-        bail!("--corpus must not be empty");
-    }
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir = crate::workspace::corpus_generations_dir(&workspace, &args.corpus);
-    let generation_dir = if args.latest {
-        resolve_latest_generation_dir(&generations_dir, "corpus")?
+    let generation_dir = if let Some(generation) = args.generation.as_deref() {
+        crate::workspace::resolve_corpus_generation(&workspace, generation)?
+    } else if args.current {
+        if let Some(corpus) = args.corpus.as_deref() {
+            crate::workspace::resolve_family_current_corpus_dir(&workspace, corpus)?
+        } else {
+            crate::workspace::resolve_workspace_current_corpus_dir(&workspace)?
+        }
+    } else if args.latest {
+        let corpus = resolve_corpus_name(&workspace, args.corpus.as_deref())?;
+        resolve_latest_generation_dir(&crate::workspace::corpus_generations_dir(
+            &workspace, &corpus,
+        ))?
     } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_generation_dir(&generations_dir, generation)?
+        bail!("provide GENERATION, --current, or --latest");
     };
+
     let manifest = load_manifest(&generation_dir)?;
+    validate_corpus_match(args.corpus.as_deref(), &manifest)?;
     let active_path = fs::read_link(crate::workspace::corpus_current_path(
         &workspace,
-        &args.corpus,
+        &manifest.corpus,
     ))
     .ok();
     let is_active = active_path
@@ -227,30 +240,26 @@ fn run_show(args: ShowArgs) -> Result<()> {
 }
 
 fn run_rm(args: RmArgs) -> Result<()> {
-    if args.corpus.trim().is_empty() {
-        bail!("--corpus must not be empty");
-    }
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir = crate::workspace::corpus_generations_dir(&workspace, &args.corpus);
-    let generation_dir = if args.latest {
-        resolve_latest_generation_dir(&generations_dir, "corpus")?
-    } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_generation_dir(&generations_dir, generation)?
-    };
+    let generation_dir = resolve_corpus_generation_for_mutation(
+        &workspace,
+        args.generation.as_deref(),
+        args.latest,
+        args.corpus.as_deref(),
+    )?;
     let manifest = load_manifest(&generation_dir)?;
+    validate_corpus_match(args.corpus.as_deref(), &manifest)?;
 
-    let current_path = crate::workspace::corpus_current_path(&workspace, &args.corpus);
+    let current_path = crate::workspace::corpus_current_path(&workspace, &manifest.corpus);
     if fs::read_link(&current_path)
         .ok()
         .as_ref()
         .is_some_and(|current| current == &generation_dir)
+        || crate::workspace::try_resolve_workspace_current_corpus_dir(&workspace)
+            .as_ref()
+            .is_some_and(|current| current == &generation_dir)
     {
         bail!(
             "refusing to remove active corpus generation: {}",
@@ -271,43 +280,20 @@ fn run_rm(args: RmArgs) -> Result<()> {
 }
 
 fn run_use(args: UseArgs) -> Result<()> {
-    if args.corpus.trim().is_empty() {
-        bail!("--corpus must not be empty");
-    }
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir = crate::workspace::corpus_generations_dir(&workspace, &args.corpus);
-    let generation_dir = if args.latest {
-        resolve_latest_generation_dir(&generations_dir, "corpus")?
-    } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_generation_dir(&generations_dir, generation)?
-    };
-
+    let generation_dir = resolve_corpus_generation_for_mutation(
+        &workspace,
+        args.generation.as_deref(),
+        args.latest,
+        args.corpus.as_deref(),
+    )?;
     let manifest = load_manifest(&generation_dir)?;
+    validate_corpus_match(args.corpus.as_deref(), &manifest)?;
 
-    if manifest.corpus != args.corpus {
-        bail!(
-            "generation corpus mismatch: expected '{}', manifest says '{}'",
-            args.corpus,
-            manifest.corpus
-        );
-    }
-
-    fs::create_dir_all(
-        generations_dir
-            .parent()
-            .context("invalid corpus generations path")?,
-    )
-    .with_context(|| format!("failed to create {}", generations_dir.display()))?;
-
-    let current_path = crate::workspace::corpus_current_path(&workspace, &args.corpus);
-    replace_symlink(&generation_dir, &current_path)?;
+    crate::workspace::set_current_corpus(&workspace, &manifest.corpus, &generation_dir)?;
+    let current_path = crate::workspace::corpus_current_path(&workspace, &manifest.corpus);
 
     println!(
         "active corpus generation: {} -> {}",
@@ -334,6 +320,88 @@ fn load_manifest(generation_dir: &Path) -> Result<CorpusManifest> {
     }
 
     Ok(manifest)
+}
+
+fn resolve_corpus_generation_for_mutation(
+    workspace: &Path,
+    generation: Option<&str>,
+    latest: bool,
+    corpus: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(generation) = generation {
+        return crate::workspace::resolve_corpus_generation(workspace, generation);
+    }
+    if latest {
+        let corpus = resolve_corpus_name(workspace, corpus)?;
+        return resolve_latest_generation_dir(&crate::workspace::corpus_generations_dir(
+            workspace, &corpus,
+        ));
+    }
+
+    bail!("provide GENERATION or --latest")
+}
+
+fn validate_corpus_match(expected: Option<&str>, manifest: &CorpusManifest) -> Result<()> {
+    if let Some(expected) = expected {
+        if expected.trim().is_empty() {
+            bail!("--corpus must not be empty");
+        }
+        if manifest.corpus != expected {
+            bail!(
+                "generation corpus mismatch: expected '{}', manifest says '{}'",
+                expected,
+                manifest.corpus
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_corpus_name(workspace: &Path, corpus: Option<&str>) -> Result<String> {
+    if let Some(corpus) = corpus {
+        if corpus.trim().is_empty() {
+            bail!("--corpus must not be empty");
+        }
+        return Ok(corpus.to_string());
+    }
+
+    let generation_dir = crate::workspace::resolve_workspace_current_corpus_dir(workspace)?;
+    let current = crate::workspace::locate_corpus_generation_dir(workspace, &generation_dir)
+        .context("workspace current corpus is outside the workspace corpus tree")?;
+    Ok(current.corpus)
+}
+
+fn resolve_latest_generation_dir(generations_dir: &Path) -> Result<PathBuf> {
+    if !generations_dir.exists() {
+        bail!("no corpus generations: {}", generations_dir.display());
+    }
+
+    let mut generation_dirs = Vec::new();
+    for entry in fs::read_dir(generations_dir)
+        .with_context(|| format!("failed to read {}", generations_dir.display()))?
+    {
+        let path = entry?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+
+        let manifest = load_manifest(&path)?;
+        generation_dirs.push((manifest.generation_id, path));
+    }
+
+    generation_dirs.sort_by(|left, right| left.0.cmp(&right.0));
+    generation_dirs
+        .pop()
+        .map(|(_, path)| path)
+        .with_context(|| format!("no corpus generations: {}", generations_dir.display()))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -366,103 +434,4 @@ struct CorpusSnapshot {
     format: String,
     compression: Option<String>,
     document_count: usize,
-}
-
-fn resolve_generation_dir(generations_dir: &Path, generation: &str) -> Result<PathBuf> {
-    let candidate = Path::new(generation);
-
-    let generation_dir = if candidate.components().count() > 1 || candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        generations_dir.join(generation)
-    };
-
-    if !generation_dir.exists() {
-        bail!(
-            "corpus generation does not exist: {}",
-            generation_dir.display()
-        );
-    }
-
-    if !generation_dir.is_dir() {
-        bail!(
-            "corpus generation is not a directory: {}",
-            generation_dir.display()
-        );
-    }
-
-    Ok(generation_dir)
-}
-
-fn resolve_latest_generation_dir(generations_dir: &Path, label: &str) -> Result<PathBuf> {
-    if !generations_dir.exists() {
-        bail!("no {label} generations: {}", generations_dir.display());
-    }
-
-    let mut generation_dirs = Vec::new();
-    for entry in fs::read_dir(generations_dir)
-        .with_context(|| format!("failed to read {}", generations_dir.display()))?
-    {
-        let path = entry?.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with('.'))
-        {
-            continue;
-        }
-        let manifest = load_manifest(&path)?;
-        generation_dirs.push((manifest.generation_id, path));
-    }
-
-    generation_dirs.sort_by(|left, right| left.0.cmp(&right.0));
-    generation_dirs
-        .pop()
-        .map(|(_, path)| path)
-        .with_context(|| format!("no {label} generations: {}", generations_dir.display()))
-}
-
-fn replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-
-    match fs::symlink_metadata(link_path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-                fs::remove_dir_all(link_path)
-                    .with_context(|| format!("failed to remove {}", link_path.display()))?;
-            } else {
-                fs::remove_file(link_path)
-                    .with_context(|| format!("failed to remove {}", link_path.display()))?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", link_path.display()));
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link_path).with_context(|| {
-            format!(
-                "failed to create symlink {} -> {}",
-                link_path.display(),
-                target.display()
-            )
-        })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        bail!("corpus activation symlinks are only implemented on unix-like systems");
-    }
-
-    Ok(())
 }

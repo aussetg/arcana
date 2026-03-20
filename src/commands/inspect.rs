@@ -28,8 +28,11 @@ pub struct InspectDocArgs {
     #[arg(value_name = "DOCUMENT_ID")]
     pub document_id: String,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(long, value_name = "GENERATION", help = "Corpus generation id or path")]
+    pub corpus_generation: Option<String>,
+
+    #[arg(long, help = "Resolve from the active generation for CORPUS")]
+    pub corpus: Option<String>,
 
     #[arg(
         long,
@@ -51,24 +54,29 @@ fn run_inner(args: InspectArgs) -> Result<()> {
     }
 }
 
-fn run_doc(args: InspectDocArgs, json: bool) -> Result<()> {
+pub(crate) fn run_doc(args: InspectDocArgs, json: bool) -> Result<()> {
     if args.document_id.trim().is_empty() {
         bail!("document id must not be empty");
     }
-    if args.corpus.trim().is_empty() {
+    if let Some(generation) = args.corpus_generation.as_deref()
+        && generation.trim().is_empty()
+    {
+        bail!("--corpus-generation must not be empty");
+    }
+    if let Some(corpus) = args.corpus.as_deref()
+        && corpus.trim().is_empty()
+    {
         bail!("--corpus must not be empty");
     }
 
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let current_path = crate::workspace::corpus_current_path(&workspace, &args.corpus);
-    let generation_dir = fs::read_link(&current_path).with_context(|| {
-        format!(
-            "failed to resolve active corpus generation at {}; run `arcana corpus use ...` first",
-            current_path.display()
-        )
-    })?;
+    let generation_dir = resolve_document_generation_dir(
+        &workspace,
+        args.corpus_generation.as_deref(),
+        args.corpus.as_deref(),
+    )?;
 
     let manifest = load_manifest(&generation_dir)?;
     let document = find_document(&generation_dir, &manifest.snapshots, &args.document_id)?;
@@ -129,6 +137,47 @@ pub(crate) fn print_text(generation_id: &str, document: &NormalizedDocument) {
     if !document.bibliographic.subjects.is_empty() {
         println!("subjects: {}", document.bibliographic.subjects.join(" ; "));
     }
+}
+
+pub(crate) fn load_index_corpus_generation_id(index_generation_dir: &Path) -> Result<String> {
+    let manifest_path = index_generation_dir.join("manifest.yaml");
+    let manifest: IndexGenerationManifest = serde_yaml::from_str(
+        &fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?,
+    )
+    .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+
+    if manifest.manifest_kind != "index_generation" {
+        bail!(
+            "{} is not an index generation manifest",
+            manifest_path.display()
+        );
+    }
+
+    Ok(manifest.built_from.corpus_generation_id)
+}
+
+fn resolve_document_generation_dir(
+    workspace: &Path,
+    corpus_generation: Option<&str>,
+    corpus: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(generation) = corpus_generation {
+        return crate::workspace::resolve_corpus_generation(workspace, generation);
+    }
+
+    if let Some(corpus) = corpus {
+        return crate::workspace::resolve_family_current_corpus_dir(workspace, corpus);
+    }
+
+    if let Some(index_generation_dir) =
+        crate::workspace::try_resolve_workspace_current_index_dir(workspace)
+    {
+        let corpus_generation_id = load_index_corpus_generation_id(&index_generation_dir)?;
+        return crate::workspace::resolve_corpus_generation(workspace, &corpus_generation_id);
+    }
+
+    crate::workspace::resolve_workspace_current_corpus_dir(workspace)
 }
 
 fn find_document(
@@ -205,4 +254,15 @@ struct CorpusManifest {
 #[derive(Debug, Deserialize)]
 struct Snapshot {
     path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct IndexGenerationManifest {
+    manifest_kind: String,
+    built_from: BuiltFrom,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuiltFrom {
+    corpus_generation_id: String,
 }

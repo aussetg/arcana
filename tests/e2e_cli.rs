@@ -119,14 +119,29 @@ fn ingest_and_activate_corpus_generation_cli_end_to_end() {
     let target = fs::read_link(&current).unwrap();
     assert_eq!(target, generation);
 
-    let list_out = run_ok(&[
-        "corpus",
-        "list",
+    let workspace_current = workspace.join("current-corpus");
+    let workspace_target = fs::read_link(&workspace_current).unwrap();
+    assert_eq!(workspace_target, generation);
+
+    let status_out = run_ok(&["status", "--workspace", workspace.to_str().unwrap()]);
+    assert!(status_out.contains("current_corpus.generation_id:"));
+    assert!(status_out.contains("current_index: (unset)"));
+
+    let status_json = run_ok(&[
+        "status",
+        "--json",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
+    let status_value: Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(status_value["kind"], "status_report");
+    assert_eq!(
+        status_value["current_corpus"]["generation_id"],
+        generation_name.clone()
+    );
+    assert!(status_value["current_index"].is_null());
+
+    let list_out = run_ok(&["corpus", "list", "--workspace", workspace.to_str().unwrap()]);
     assert!(list_out.contains("corp_"));
 
     let show_out = run_ok(&[
@@ -135,11 +150,18 @@ fn ingest_and_activate_corpus_generation_cli_end_to_end() {
         &generation_name,
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     assert!(show_out.contains("generation_id:"));
     assert!(show_out.contains("document_count:"));
+
+    let show_current_out = run_ok(&[
+        "corpus",
+        "show",
+        "--current",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(show_current_out.contains("generation_id:"));
 
     let show_latest_out = run_ok(&[
         "corpus",
@@ -147,10 +169,17 @@ fn ingest_and_activate_corpus_generation_cli_end_to_end() {
         "--latest",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     assert!(show_latest_out.contains("generation_id:"));
+
+    let use_explicit_out = run_ok(&[
+        "corpus",
+        "use",
+        &generation_name,
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(use_explicit_out.contains("active corpus generation"));
 
     let use_latest_out = run_ok(&[
         "corpus",
@@ -158,8 +187,6 @@ fn ingest_and_activate_corpus_generation_cli_end_to_end() {
         "--latest",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     assert!(use_latest_out.contains("active corpus generation"));
 
@@ -242,6 +269,7 @@ fn build_activate_and_search_index_cli_end_to_end() {
     run_ok(&[
         "ingest",
         "aa",
+        "--use",
         "--input",
         root.to_str().unwrap(),
         "--workspace",
@@ -263,28 +291,14 @@ fn build_activate_and_search_index_cli_end_to_end() {
         .to_string_lossy()
         .into_owned();
 
-    run_ok(&[
-        "corpus",
-        "use",
-        &corpus_generation_name,
-        "--workspace",
-        workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
-    ]);
-
     let build_out = run_ok(&[
         "index",
         "build",
+        "--from",
+        &corpus_generation_name,
         "--use",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
-        "--engine",
-        "tantivy",
-        "--kind",
-        "document_lexical",
     ]);
     assert!(build_out.contains("built index generation"));
     assert!(build_out.contains("active: true"));
@@ -324,6 +338,51 @@ fn build_activate_and_search_index_cli_end_to_end() {
     let target = fs::read_link(&current).unwrap();
     assert_eq!(target, index_generation);
 
+    let workspace_current = workspace.join("current-index");
+    let workspace_target = fs::read_link(&workspace_current).unwrap();
+    assert_eq!(workspace_target, index_generation);
+
+    let status_json = run_ok(&[
+        "status",
+        "--json",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    let status_value: Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(status_value["kind"], "status_report");
+    assert_eq!(
+        status_value["current_index"]["generation_id"],
+        index_generation_name.clone()
+    );
+    assert_eq!(
+        status_value["current_index"]["built_from_corpus_generation_id"],
+        corpus_generation_name.clone()
+    );
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let second_build_out = run_ok(&[
+        "index",
+        "build",
+        "--from",
+        &corpus_generation_name,
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(second_build_out.contains("built index generation"));
+
+    let mut index_generations: Vec<_> = fs::read_dir(&index_generations_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    index_generations.sort();
+    assert_eq!(index_generations.len(), 2);
+    let latest_index_generation = index_generations.pop().unwrap();
+    let latest_index_generation_name = latest_index_generation
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
     let list_out = run_ok(&[
         "index",
         "list",
@@ -344,15 +403,18 @@ fn build_activate_and_search_index_cli_end_to_end() {
         &index_generation_name,
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
-        "--engine",
-        "tantivy",
-        "--kind",
-        "document_lexical",
     ]);
     assert!(show_out.contains("generation_id:"));
     assert!(show_out.contains("index_schema_marker:"));
+
+    let show_current_out = run_ok(&[
+        "index",
+        "show",
+        "--current",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(show_current_out.contains(&index_generation_name));
 
     let show_latest_out = run_ok(&[
         "index",
@@ -360,14 +422,8 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "--latest",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
-        "--engine",
-        "tantivy",
-        "--kind",
-        "document_lexical",
     ]);
-    assert!(show_latest_out.contains("generation_id:"));
+    assert!(show_latest_out.contains(&latest_index_generation_name));
     assert!(show_latest_out.contains("index_schema_marker:"));
 
     let inspect_out = run_ok(&[
@@ -376,8 +432,6 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "aa:aa-llm-1",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     assert!(inspect_out.contains("document_id: aa:aa-llm-1"));
     assert!(inspect_out.contains("title: Large Language Models in Practice"));
@@ -389,12 +443,29 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "aa:aa-llm-1",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     let inspect_value: Value = serde_json::from_str(&inspect_json).unwrap();
     assert_eq!(inspect_value["kind"], "inspect_document_report");
     assert_eq!(inspect_value["document"]["document_id"], "aa:aa-llm-1");
+
+    let doc_out = run_ok(&[
+        "doc",
+        "aa:aa-llm-1",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(doc_out.contains("document_id: aa:aa-llm-1"));
+
+    let doc_json = run_ok(&[
+        "doc",
+        "--json",
+        "aa:aa-llm-1",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    let doc_value: Value = serde_json::from_str(&doc_json).unwrap();
+    assert_eq!(doc_value["kind"], "inspect_document_report");
+    assert_eq!(doc_value["document"]["document_id"], "aa:aa-llm-1");
 
     let search_out = run_ok(&[
         "search",
@@ -403,6 +474,24 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "large language models",
     ]);
     assert!(search_out.contains("Large Language Models in Practice"));
+
+    let search_explicit_index_out = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--index",
+        &index_generation_name,
+        "large language models",
+    ]);
+    assert!(search_explicit_index_out.contains("Large Language Models in Practice"));
+
+    let search_prefix_out = run_ok(&[
+        "search",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "isbn:9780131103627",
+    ]);
+    assert!(search_prefix_out.contains("Large Language Models in Practice"));
 
     let search_show_doc_out = run_ok(&[
         "search",
@@ -420,8 +509,7 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "--workspace",
         workspace.to_str().unwrap(),
         "--json",
-        "--isbn",
-        "9780131103627",
+        "isbn:9780131103627",
     ]);
     let search_value: Value = serde_json::from_str(&search_json).unwrap();
     assert_eq!(search_value["report_version"], 1);
@@ -435,8 +523,7 @@ fn build_activate_and_search_index_cli_end_to_end() {
         workspace.to_str().unwrap(),
         "--json",
         "--show-doc",
-        "--isbn",
-        "9780131103627",
+        "isbn:9780131103627",
     ]);
     let search_show_doc_value: Value = serde_json::from_str(&search_show_doc_json).unwrap();
     assert_eq!(search_show_doc_value["kind"], "search_report");
@@ -465,8 +552,6 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "corp_old_manual",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
     ]);
     assert!(corpus_rm_out.contains("removed corpus generation"));
     assert!(!corpus_old.exists());
@@ -485,15 +570,21 @@ fn build_activate_and_search_index_cli_end_to_end() {
         "idx_old_manual",
         "--workspace",
         workspace.to_str().unwrap(),
-        "--corpus",
-        "library",
-        "--engine",
-        "tantivy",
-        "--kind",
-        "document_lexical",
     ]);
     assert!(index_rm_out.contains("removed index generation"));
     assert!(!index_old.exists());
+
+    let use_out = run_ok(&[
+        "index",
+        "use",
+        "--latest",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+    assert!(use_out.contains("active index generation"));
+
+    let current = fs::read_link(&current).unwrap();
+    assert_eq!(current, latest_index_generation);
 
     let _ = fs::remove_dir_all(root);
 }

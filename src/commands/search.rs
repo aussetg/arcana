@@ -1,9 +1,7 @@
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use serde::Deserialize;
 
 use crate::output::search::{SearchQueryMode, SearchReport};
 
@@ -16,16 +14,17 @@ pub struct SearchArgs {
     )]
     pub workspace: Option<PathBuf>,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(
+        long,
+        value_name = "GENERATION",
+        help = "Index generation id or path (defaults to workspace current index)"
+    )]
+    pub index: Option<String>,
 
-    #[arg(long, default_value = "tantivy")]
-    pub engine: String,
-
-    #[arg(long, default_value = "document_lexical")]
-    pub kind: String,
-
-    #[arg(value_name = "QUERY")]
+    #[arg(
+        value_name = "QUERY",
+        help = "Keyword query or exact prefix like isbn:..., doi:..., md5:..."
+    )]
     pub query: Option<String>,
 
     #[arg(long)]
@@ -65,20 +64,13 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     if args.limit == 0 {
         bail!("--limit must be greater than zero");
     }
-
-    let query_count = usize::from(args.query.is_some())
-        + usize::from(args.isbn.is_some())
-        + usize::from(args.doi.is_some())
-        + usize::from(args.md5.is_some());
-
-    if query_count == 0 {
-        bail!("provide a keyword query or one exact lookup flag")
+    if let Some(index) = args.index.as_deref()
+        && index.trim().is_empty()
+    {
+        bail!("--index must not be empty");
     }
 
-    if query_count > 1 {
-        bail!("use only one of QUERY, --isbn, --doi, or --md5 at a time")
-    }
-
+    let selection = resolve_query_selection(args.query, args.isbn, args.doi, args.md5)?;
     let filters = crate::query::SearchFilters {
         language: args.language,
         extension: args.extension,
@@ -90,54 +82,31 @@ fn run_inner(args: SearchArgs) -> Result<()> {
         .workspace
         .clone()
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let active_index =
-        crate::workspace::index_current_path(&workspace, &args.corpus, &args.engine, &args.kind);
-    let index_generation_dir = fs::read_link(&active_index).with_context(|| {
-        format!(
-            "failed to resolve active index generation at {}; run `arcana index use ...` first",
-            active_index.display()
-        )
-    })?;
+    let index_generation_dir = if let Some(index) = args.index.as_deref() {
+        crate::workspace::resolve_index_generation(&workspace, index)?
+    } else {
+        crate::workspace::resolve_workspace_current_index_dir(&workspace)?
+    };
     let index_dir = index_generation_dir.join("index");
 
-    let (query_mode, query_text, results) = if let Some(query) = args.query {
-        (
+    let (query_mode, query_text, results) = match selection {
+        QuerySelection::Keyword(query) => (
             SearchQueryMode::Keyword,
             query.clone(),
             crate::index::search_document_lexical_index(&index_dir, &query, &filters)?,
-        )
-    } else if let Some(isbn) = args.isbn {
-        (
-            SearchQueryMode::Isbn,
-            isbn.clone(),
-            crate::index::search_document_lexical_exact(
-                &index_dir,
-                &["isbn10", "isbn13"],
-                &isbn,
-                &filters,
-            )?,
-        )
-    } else if let Some(doi) = args.doi {
-        (
-            SearchQueryMode::Doi,
-            doi.clone(),
-            crate::index::search_document_lexical_exact(&index_dir, &["doi"], &doi, &filters)?,
-        )
-    } else if let Some(md5) = args.md5 {
-        (
-            SearchQueryMode::Md5,
-            md5.clone(),
-            crate::index::search_document_lexical_exact(&index_dir, &["md5"], &md5, &filters)?,
-        )
-    } else {
-        bail!("unreachable search mode")
+        ),
+        QuerySelection::Exact { mode, kinds, value } => (
+            mode,
+            value.clone(),
+            crate::index::search_document_lexical_exact(&index_dir, kinds, &value, &filters)?,
+        ),
     };
 
     let inspected_documents = if args.show_doc {
-        let corpus_generation_id = load_index_corpus_generation_id(&index_generation_dir)?;
+        let corpus_generation_id =
+            crate::commands::inspect::load_index_corpus_generation_id(&index_generation_dir)?;
         let corpus_generation_dir =
-            crate::workspace::corpus_generations_dir(&workspace, &args.corpus)
-                .join(&corpus_generation_id);
+            crate::workspace::resolve_corpus_generation(&workspace, &corpus_generation_id)?;
 
         let mut documents = Vec::with_capacity(results.len());
         for result in &results {
@@ -170,34 +139,108 @@ fn run_inner(args: SearchArgs) -> Result<()> {
             }
         }
     }
+
     Ok(())
 }
 
-fn load_index_corpus_generation_id(index_generation_dir: &std::path::Path) -> Result<String> {
-    let manifest_path = index_generation_dir.join("manifest.yaml");
-    let manifest: IndexGenerationManifest = serde_yaml::from_str(
-        &fs::read_to_string(&manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?,
-    )
-    .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+enum QuerySelection {
+    Keyword(String),
+    Exact {
+        mode: SearchQueryMode,
+        kinds: &'static [&'static str],
+        value: String,
+    },
+}
 
-    if manifest.manifest_kind != "index_generation" {
-        bail!(
-            "{} is not an index generation manifest",
-            manifest_path.display()
-        );
+fn resolve_query_selection(
+    query: Option<String>,
+    isbn: Option<String>,
+    doi: Option<String>,
+    md5: Option<String>,
+) -> Result<QuerySelection> {
+    let explicit_count =
+        usize::from(isbn.is_some()) + usize::from(doi.is_some()) + usize::from(md5.is_some());
+
+    if explicit_count > 1 {
+        bail!("use only one of QUERY, --isbn, --doi, or --md5 at a time");
+    }
+    if explicit_count > 0 && query.is_some() {
+        bail!("use only one of QUERY, --isbn, --doi, or --md5 at a time");
     }
 
-    Ok(manifest.built_from.corpus_generation_id)
+    if let Some(value) = isbn {
+        return exact_selection(
+            SearchQueryMode::Isbn,
+            &["isbn10", "isbn13"],
+            value,
+            "--isbn",
+        );
+    }
+    if let Some(value) = doi {
+        return exact_selection(SearchQueryMode::Doi, &["doi"], value, "--doi");
+    }
+    if let Some(value) = md5 {
+        return exact_selection(SearchQueryMode::Md5, &["md5"], value, "--md5");
+    }
+
+    let query = query.context("provide a keyword query or one exact lookup flag")?;
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("QUERY must not be empty");
+    }
+
+    if let Some(selection) = parse_prefixed_query(query)? {
+        return Ok(selection);
+    }
+
+    Ok(QuerySelection::Keyword(query.to_string()))
 }
 
-#[derive(Debug, Deserialize)]
-struct IndexGenerationManifest {
-    manifest_kind: String,
-    built_from: BuiltFrom,
+fn exact_selection(
+    mode: SearchQueryMode,
+    kinds: &'static [&'static str],
+    value: String,
+    flag: &str,
+) -> Result<QuerySelection> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("{flag} must not be empty");
+    }
+
+    Ok(QuerySelection::Exact {
+        mode,
+        kinds,
+        value: value.to_string(),
+    })
 }
 
-#[derive(Debug, Deserialize)]
-struct BuiltFrom {
-    corpus_generation_id: String,
+fn parse_prefixed_query(query: &str) -> Result<Option<QuerySelection>> {
+    let Some((kind, value)) = query.split_once(':') else {
+        return Ok(None);
+    };
+
+    let value = value.trim().to_string();
+    let selection = match kind.to_ascii_lowercase().as_str() {
+        "isbn" => Some(exact_selection(
+            SearchQueryMode::Isbn,
+            &["isbn10", "isbn13"],
+            value,
+            "isbn:",
+        )?),
+        "doi" => Some(exact_selection(
+            SearchQueryMode::Doi,
+            &["doi"],
+            value,
+            "doi:",
+        )?),
+        "md5" => Some(exact_selection(
+            SearchQueryMode::Md5,
+            &["md5"],
+            value,
+            "md5:",
+        )?),
+        _ => None,
+    };
+
+    Ok(selection)
 }

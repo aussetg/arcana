@@ -225,8 +225,7 @@ fn run_aa(args: AaIngestArgs) -> Result<()> {
     })?;
 
     if args.use_after_ingest {
-        let current_path = crate::workspace::corpus_current_path(&workspace, &args.corpus);
-        replace_symlink(&generation_dir, &current_path)?;
+        crate::workspace::set_current_corpus(&workspace, &args.corpus, &generation_dir)?;
     }
 
     println!(
@@ -638,26 +637,4 @@ fn format_elapsed(elapsed: Duration) -> String {
     } else {
         format!("{seconds}s")
     }
-}
-
-fn replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-
-    if link_path.exists() || link_path.symlink_metadata().is_ok() {
-        fs::remove_file(link_path)
-            .with_context(|| format!("failed to remove {}", link_path.display()))?;
-    }
-
-    std::os::unix::fs::symlink(target, link_path).with_context(|| {
-        format!(
-            "failed to create symlink {} -> {}",
-            link_path.display(),
-            target.display()
-        )
-    })?;
-
-    Ok(())
 }

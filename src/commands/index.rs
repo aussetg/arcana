@@ -30,8 +30,8 @@ enum IndexCommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct BuildArgs {
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(long, help = "Expected corpus name; inferred from the source generation when omitted")]
+    pub corpus: Option<String>,
 
     #[arg(long, default_value = "tantivy")]
     pub engine: String,
@@ -39,8 +39,12 @@ pub struct BuildArgs {
     #[arg(long, default_value = "document_lexical")]
     pub kind: String,
 
-    #[arg(long, value_name = "GENERATION", help = "Corpus generation id or path")]
-    pub generation: Option<String>,
+    #[arg(
+        long,
+        value_name = "GENERATION",
+        help = "Corpus generation id or path (defaults to workspace current corpus)"
+    )]
+    pub from: Option<String>,
 
     #[arg(
         long,
@@ -83,20 +87,23 @@ pub struct ListArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ShowArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with_all = ["current", "latest"])]
     pub generation: Option<String>,
 
-    #[arg(long, conflicts_with = "generation")]
+    #[arg(long, conflicts_with_all = ["generation", "latest"])]
+    pub current: bool,
+
+    #[arg(long, conflicts_with_all = ["generation", "current"])]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    pub corpus: Option<String>,
 
-    #[arg(long, default_value = "tantivy")]
-    pub engine: String,
+    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    pub engine: Option<String>,
 
-    #[arg(long, default_value = "document_lexical")]
-    pub kind: String,
+    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    pub kind: Option<String>,
 
     #[arg(
         long,
@@ -108,20 +115,20 @@ pub struct ShowArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct RmArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with = "latest")]
     pub generation: Option<String>,
 
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    pub corpus: Option<String>,
 
-    #[arg(long, default_value = "tantivy")]
-    pub engine: String,
+    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    pub engine: Option<String>,
 
-    #[arg(long, default_value = "document_lexical")]
-    pub kind: String,
+    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    pub kind: Option<String>,
 
     #[arg(
         long,
@@ -133,20 +140,20 @@ pub struct RmArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct UseArgs {
-    #[arg(value_name = "GENERATION")]
+    #[arg(value_name = "GENERATION", conflicts_with = "latest")]
     pub generation: Option<String>,
 
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, default_value = "library")]
-    pub corpus: String,
+    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    pub corpus: Option<String>,
 
-    #[arg(long, default_value = "tantivy")]
-    pub engine: String,
+    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    pub engine: Option<String>,
 
-    #[arg(long, default_value = "document_lexical")]
-    pub kind: String,
+    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    pub kind: Option<String>,
 
     #[arg(
         long,
@@ -167,7 +174,10 @@ pub fn run(args: IndexArgs) -> Result<()> {
 }
 
 fn run_list(args: ListArgs) -> Result<()> {
-    validate_index_args(&args.corpus, &args.engine, &args.kind)?;
+    if args.corpus.trim().is_empty() {
+        bail!("--corpus must not be empty");
+    }
+    validate_index_args(&args.engine, &args.kind)?;
 
     let workspace = args
         .workspace
@@ -233,28 +243,46 @@ fn run_list(args: ListArgs) -> Result<()> {
 }
 
 fn run_show(args: ShowArgs) -> Result<()> {
-    validate_index_args(&args.corpus, &args.engine, &args.kind)?;
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir =
-        crate::workspace::index_generations_dir(&workspace, &args.corpus, &args.engine, &args.kind);
-    let generation_dir = if args.latest {
-        resolve_latest_index_generation_dir(&generations_dir)?
+    let generation_dir = if let Some(generation) = args.generation.as_deref() {
+        crate::workspace::resolve_index_generation(&workspace, generation)?
+    } else if args.current {
+        if let Some((corpus, engine, kind)) = explicit_index_family(
+            args.corpus.as_deref(),
+            args.engine.as_deref(),
+            args.kind.as_deref(),
+        )? {
+            crate::workspace::resolve_family_current_index_dir(&workspace, &corpus, &engine, &kind)?
+        } else {
+            crate::workspace::resolve_workspace_current_index_dir(&workspace)?
+        }
+    } else if args.latest {
+        let (corpus, engine, kind) = resolve_index_family(
+            &workspace,
+            args.corpus.as_deref(),
+            args.engine.as_deref(),
+            args.kind.as_deref(),
+        )?;
+        resolve_latest_index_generation_dir(&crate::workspace::index_generations_dir(
+            &workspace, &corpus, &engine, &kind,
+        ))?
     } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_index_generation_dir(&generations_dir, generation)?
+        bail!("provide GENERATION, --current, or --latest");
     };
     let manifest = load_index_manifest(&generation_dir)?;
+    validate_index_match(
+        &manifest,
+        args.corpus.as_deref(),
+        args.engine.as_deref(),
+        args.kind.as_deref(),
+    )?;
     let active_path = fs::read_link(crate::workspace::index_current_path(
         &workspace,
-        &args.corpus,
-        &args.engine,
-        &args.kind,
+        &manifest.corpus,
+        &manifest.engine,
+        &manifest.index_kind,
     ))
     .ok();
     let is_active = active_path
@@ -294,30 +322,38 @@ fn run_show(args: ShowArgs) -> Result<()> {
 }
 
 fn run_rm(args: RmArgs) -> Result<()> {
-    validate_index_args(&args.corpus, &args.engine, &args.kind)?;
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir =
-        crate::workspace::index_generations_dir(&workspace, &args.corpus, &args.engine, &args.kind);
-    let generation_dir = if args.latest {
-        resolve_latest_index_generation_dir(&generations_dir)?
-    } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_index_generation_dir(&generations_dir, generation)?
-    };
+    let generation_dir = resolve_index_generation_for_mutation(
+        &workspace,
+        args.generation.as_deref(),
+        args.latest,
+        args.corpus.as_deref(),
+        args.engine.as_deref(),
+        args.kind.as_deref(),
+    )?;
     let manifest = load_index_manifest(&generation_dir)?;
+    validate_index_match(
+        &manifest,
+        args.corpus.as_deref(),
+        args.engine.as_deref(),
+        args.kind.as_deref(),
+    )?;
 
-    let current_path =
-        crate::workspace::index_current_path(&workspace, &args.corpus, &args.engine, &args.kind);
+    let current_path = crate::workspace::index_current_path(
+        &workspace,
+        &manifest.corpus,
+        &manifest.engine,
+        &manifest.index_kind,
+    );
     if fs::read_link(&current_path)
         .ok()
         .as_ref()
         .is_some_and(|current| current == &generation_dir)
+        || crate::workspace::try_resolve_workspace_current_index_dir(&workspace)
+            .as_ref()
+            .is_some_and(|current| current == &generation_dir)
     {
         bail!(
             "refusing to remove active index generation: {}",
@@ -338,7 +374,12 @@ fn run_rm(args: RmArgs) -> Result<()> {
 }
 
 fn run_build(args: BuildArgs) -> Result<()> {
-    validate_index_args(&args.corpus, &args.engine, &args.kind)?;
+    if let Some(corpus) = args.corpus.as_deref()
+        && corpus.trim().is_empty()
+    {
+        bail!("--corpus must not be empty");
+    }
+    validate_index_args(&args.engine, &args.kind)?;
 
     if matches!(args.jobs, Some(0)) {
         bail!("--jobs must be greater than zero when provided");
@@ -353,10 +394,10 @@ fn run_build(args: BuildArgs) -> Result<()> {
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let corpus_generation_dir = if let Some(generation) = args.generation.as_deref() {
-        resolve_corpus_generation_dir(&workspace, &args.corpus, generation)?
+    let corpus_generation_dir = if let Some(generation) = args.from.as_deref() {
+        crate::workspace::resolve_corpus_generation(&workspace, generation)?
     } else {
-        resolve_active_corpus_generation_dir(&workspace, &args.corpus)?
+        crate::workspace::resolve_workspace_current_corpus_dir(&workspace)?
     };
 
     let corpus_manifest_path = corpus_generation_dir.join("manifest.yaml");
@@ -370,6 +411,18 @@ fn run_build(args: BuildArgs) -> Result<()> {
         bail!(
             "{} is not a corpus generation manifest",
             corpus_manifest_path.display()
+        );
+    }
+
+    let corpus = args
+        .corpus
+        .clone()
+        .unwrap_or_else(|| corpus_manifest.corpus.clone());
+    if corpus_manifest.corpus != corpus {
+        bail!(
+            "generation corpus mismatch: expected '{}', manifest says '{}'",
+            corpus,
+            corpus_manifest.corpus
         );
     }
 
@@ -392,13 +445,13 @@ fn run_build(args: BuildArgs) -> Result<()> {
     ))?;
     let generation_id = format!(
         "idx_{generation_stamp}_{}_{}_{}",
-        sanitize_name(&args.corpus),
+        sanitize_name(&corpus),
         sanitize_name(&args.engine),
         sanitize_name(&args.kind),
     );
 
     let generations_dir =
-        crate::workspace::index_generations_dir(&workspace, &args.corpus, &args.engine, &args.kind);
+        crate::workspace::index_generations_dir(&workspace, &corpus, &args.engine, &args.kind);
     let staging_dir = generations_dir.join(format!(".staging-{generation_id}"));
     let generation_dir = generations_dir.join(&generation_id);
     let index_dir = staging_dir.join("index");
@@ -433,12 +486,12 @@ fn run_build(args: BuildArgs) -> Result<()> {
         manifest_schema: INDEX_MANIFEST_SCHEMA.to_string(),
         generated_at,
         generation_id: generation_id.clone(),
-        corpus: args.corpus.clone(),
+        corpus: corpus.clone(),
         created_by: CreatedBy {
             arcana_build: env!("CARGO_PKG_VERSION").to_string(),
             command: format!(
                 "arcana index build --corpus {} --engine {} --kind {}",
-                args.corpus, args.engine, args.kind
+                corpus, args.engine, args.kind
             ),
         },
         engine: args.engine.clone(),
@@ -472,13 +525,13 @@ fn run_build(args: BuildArgs) -> Result<()> {
     })?;
 
     if args.use_after_build {
-        let current_path = crate::workspace::index_current_path(
+        crate::workspace::set_current_index(
             &workspace,
-            &args.corpus,
+            &corpus,
             &args.engine,
             &args.kind,
-        );
-        replace_symlink(&generation_dir, &current_path)?;
+            &generation_dir,
+        )?;
     }
 
     println!(
@@ -493,49 +546,39 @@ fn run_build(args: BuildArgs) -> Result<()> {
 }
 
 fn run_use(args: UseArgs) -> Result<()> {
-    validate_index_args(&args.corpus, &args.engine, &args.kind)?;
-
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
-    let generations_dir =
-        crate::workspace::index_generations_dir(&workspace, &args.corpus, &args.engine, &args.kind);
-    let generation_dir = if args.latest {
-        resolve_latest_index_generation_dir(&generations_dir)?
-    } else {
-        let generation = args
-            .generation
-            .as_deref()
-            .context("provide GENERATION or --latest")?;
-        resolve_index_generation_dir(&generations_dir, generation)?
-    };
+    let generation_dir = resolve_index_generation_for_mutation(
+        &workspace,
+        args.generation.as_deref(),
+        args.latest,
+        args.corpus.as_deref(),
+        args.engine.as_deref(),
+        args.kind.as_deref(),
+    )?;
 
     let manifest = load_index_manifest(&generation_dir)?;
-    if manifest.corpus != args.corpus {
-        bail!(
-            "index generation corpus mismatch: expected '{}', manifest says '{}'",
-            args.corpus,
-            manifest.corpus
-        );
-    }
-    if manifest.engine != args.engine {
-        bail!(
-            "index generation engine mismatch: expected '{}', manifest says '{}'",
-            args.engine,
-            manifest.engine
-        );
-    }
-    if manifest.index_kind != args.kind {
-        bail!(
-            "index generation kind mismatch: expected '{}', manifest says '{}'",
-            args.kind,
-            manifest.index_kind
-        );
-    }
+    validate_index_match(
+        &manifest,
+        args.corpus.as_deref(),
+        args.engine.as_deref(),
+        args.kind.as_deref(),
+    )?;
 
-    let current_path =
-        crate::workspace::index_current_path(&workspace, &args.corpus, &args.engine, &args.kind);
-    replace_symlink(&generation_dir, &current_path)?;
+    crate::workspace::set_current_index(
+        &workspace,
+        &manifest.corpus,
+        &manifest.engine,
+        &manifest.index_kind,
+        &generation_dir,
+    )?;
+    let current_path = crate::workspace::index_current_path(
+        &workspace,
+        &manifest.corpus,
+        &manifest.engine,
+        &manifest.index_kind,
+    );
 
     println!(
         "active index generation: {} -> {}",
@@ -564,10 +607,7 @@ fn load_index_manifest(generation_dir: &Path) -> Result<IndexManifest> {
     Ok(manifest)
 }
 
-fn validate_index_args(corpus: &str, engine: &str, kind: &str) -> Result<()> {
-    if corpus.trim().is_empty() {
-        bail!("--corpus must not be empty");
-    }
+fn validate_index_args(engine: &str, kind: &str) -> Result<()> {
     if engine.trim().is_empty() {
         bail!("--engine must not be empty");
     }
@@ -577,30 +617,114 @@ fn validate_index_args(corpus: &str, engine: &str, kind: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_active_corpus_generation_dir(workspace: &Path, corpus: &str) -> Result<PathBuf> {
-    let current_path = crate::workspace::corpus_current_path(workspace, corpus);
-    fs::read_link(&current_path).with_context(|| {
-        format!(
-            "failed to resolve active corpus generation at {}; run `arcana corpus use ...` first",
-            current_path.display()
-        )
-    })
+fn explicit_index_family(
+    corpus: Option<&str>,
+    engine: Option<&str>,
+    kind: Option<&str>,
+) -> Result<Option<(String, String, String)>> {
+    match (corpus, engine, kind) {
+        (Some(corpus), Some(engine), Some(kind)) => {
+            if corpus.trim().is_empty() {
+                bail!("--corpus must not be empty");
+            }
+            if engine.trim().is_empty() {
+                bail!("--engine must not be empty");
+            }
+            if kind.trim().is_empty() {
+                bail!("--kind must not be empty");
+            }
+            Ok(Some((
+                corpus.to_string(),
+                engine.to_string(),
+                kind.to_string(),
+            )))
+        }
+        (None, None, None) => Ok(None),
+        _ => bail!("provide all of --corpus, --engine, and --kind together"),
+    }
 }
 
-fn resolve_corpus_generation_dir(
+fn resolve_index_family(
     workspace: &Path,
-    corpus: &str,
-    generation: &str,
-) -> Result<PathBuf> {
-    resolve_generation_dir(
-        &crate::workspace::corpus_generations_dir(workspace, corpus),
-        generation,
-        "corpus",
-    )
+    corpus: Option<&str>,
+    engine: Option<&str>,
+    kind: Option<&str>,
+) -> Result<(String, String, String)> {
+    if let Some(family) = explicit_index_family(corpus, engine, kind)? {
+        return Ok(family);
+    }
+
+    let generation_dir = crate::workspace::resolve_workspace_current_index_dir(workspace)?;
+    let current = crate::workspace::locate_index_generation_dir(workspace, &generation_dir)
+        .context("workspace current index is outside the workspace index tree")?;
+    Ok((current.corpus, current.engine, current.kind))
 }
 
-fn resolve_index_generation_dir(generations_dir: &Path, generation: &str) -> Result<PathBuf> {
-    resolve_generation_dir(generations_dir, generation, "index")
+fn resolve_index_generation_for_mutation(
+    workspace: &Path,
+    generation: Option<&str>,
+    latest: bool,
+    corpus: Option<&str>,
+    engine: Option<&str>,
+    kind: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(generation) = generation {
+        return crate::workspace::resolve_index_generation(workspace, generation);
+    }
+    if latest {
+        let (corpus, engine, kind) = resolve_index_family(workspace, corpus, engine, kind)?;
+        return resolve_latest_index_generation_dir(&crate::workspace::index_generations_dir(
+            workspace, &corpus, &engine, &kind,
+        ));
+    }
+
+    bail!("provide GENERATION or --latest")
+}
+
+fn validate_index_match(
+    manifest: &IndexManifest,
+    expected_corpus: Option<&str>,
+    expected_engine: Option<&str>,
+    expected_kind: Option<&str>,
+) -> Result<()> {
+    if let Some(expected_corpus) = expected_corpus {
+        if expected_corpus.trim().is_empty() {
+            bail!("--corpus must not be empty");
+        }
+        if manifest.corpus != expected_corpus {
+            bail!(
+                "index generation corpus mismatch: expected '{}', manifest says '{}'",
+                expected_corpus,
+                manifest.corpus
+            );
+        }
+    }
+    if let Some(expected_engine) = expected_engine {
+        if expected_engine.trim().is_empty() {
+            bail!("--engine must not be empty");
+        }
+        if manifest.engine != expected_engine {
+            bail!(
+                "index generation engine mismatch: expected '{}', manifest says '{}'",
+                expected_engine,
+                manifest.engine
+            );
+        }
+    }
+    if let Some(expected_kind) = expected_kind {
+        if expected_kind.trim().is_empty() {
+            bail!("--kind must not be empty");
+        }
+        if manifest.index_kind != expected_kind {
+            bail!(
+                "index generation kind mismatch: expected '{}', manifest says '{}'",
+                expected_kind,
+                manifest.index_kind
+            );
+        }
+    }
+
+    Ok(())
 }
 
 fn resolve_latest_index_generation_dir(generations_dir: &Path) -> Result<PathBuf> {
@@ -635,76 +759,6 @@ fn resolve_latest_index_generation_dir(generations_dir: &Path) -> Result<PathBuf
         .with_context(|| format!("no index generations: {}", generations_dir.display()))
 }
 
-fn resolve_generation_dir(
-    generations_dir: &Path,
-    generation: &str,
-    label: &str,
-) -> Result<PathBuf> {
-    let candidate = Path::new(generation);
-    let generation_dir = if candidate.components().count() > 1 || candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        generations_dir.join(generation)
-    };
-
-    if !generation_dir.exists() {
-        bail!(
-            "{label} generation does not exist: {}",
-            generation_dir.display()
-        );
-    }
-    if !generation_dir.is_dir() {
-        bail!(
-            "{label} generation is not a directory: {}",
-            generation_dir.display()
-        );
-    }
-
-    Ok(generation_dir)
-}
-
-fn replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-
-    match fs::symlink_metadata(link_path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-                fs::remove_dir_all(link_path)
-                    .with_context(|| format!("failed to remove {}", link_path.display()))?;
-            } else {
-                fs::remove_file(link_path)
-                    .with_context(|| format!("failed to remove {}", link_path.display()))?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", link_path.display()));
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link_path).with_context(|| {
-            format!(
-                "failed to create symlink {} -> {}",
-                link_path.display(),
-                target.display()
-            )
-        })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        bail!("index activation symlinks are only implemented on unix-like systems");
-    }
-
-    Ok(())
-}
-
 fn sanitize_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
 
@@ -722,6 +776,7 @@ fn sanitize_name(name: &str) -> String {
 #[derive(Debug, Clone, Deserialize)]
 struct CorpusManifest {
     manifest_kind: String,
+    corpus: String,
     generation_id: String,
     source_adapter: String,
     normalization: CorpusNormalization,

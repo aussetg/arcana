@@ -61,22 +61,26 @@ arcana ingest aa \
   --use
 ```
 
-Build a Tantivy index generation:
+Build a Tantivy index generation from the current corpus:
 
 ```sh
-arcana index build \
-  --corpus library \
-  --engine tantivy \
-  --kind document_lexical \
-  --use
+arcana index build --use
+```
+
+Or target a specific corpus generation explicitly:
+
+```sh
+arcana index build --from <corpus-generation> --use
 ```
 
 Search:
 
 ```sh
+arcana status
 arcana search "large language models"
-arcana search --isbn 9780131103627
+arcana search isbn:9780131103627
 arcana search --show-doc "large language models"
+arcana doc aa:aa-llm-1
 arcana inspect doc aa:aa-llm-1
 ```
 
@@ -84,11 +88,13 @@ Inspect and manage generations:
 
 ```sh
 arcana corpus list
+arcana corpus show --current
 arcana corpus show --latest
 arcana corpus use --latest
 arcana corpus rm <corpus-generation>
 
 arcana index list
+arcana index show --current
 arcana index show --latest
 arcana index use --latest
 arcana index rm <index-generation>
@@ -145,17 +151,21 @@ arcana config ...
 arcana ingest aa ...
 arcana corpus list|show|use|rm ...
 arcana index build|list|show|use|rm ...
+arcana doc ...
 arcana inspect doc ...
 arcana search ...
+arcana status
 ```
 
 ## Current command highlights
 
 - `arcana ingest aa --use` — ingest and activate a corpus generation
 - `arcana corpus show --latest` — inspect the newest corpus generation
-- `arcana index build --use` — build and activate an index generation
+- `arcana index build --use` — build from the workspace current corpus and activate the result
 - `arcana index show --latest` — inspect the newest index generation
+- `arcana doc ...` — short path for normalized document inspection
 - `arcana search --show-doc ...` — search and inline normalized document inspection
+- `arcana status` — show the workspace current corpus and current index
 
 ## Benchmarking
 
