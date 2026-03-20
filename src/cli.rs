@@ -21,6 +21,7 @@ enum Command {
     Index(crate::commands::index::IndexArgs),
     Inspect(crate::commands::inspect::InspectArgs),
     Search(crate::commands::search::SearchArgs),
+    Source(crate::commands::source::SourceArgs),
     Status(crate::commands::status::StatusArgs),
 }
 
@@ -35,6 +36,7 @@ pub fn run() -> Result<()> {
         Command::Index(args) => crate::commands::index::run(args),
         Command::Inspect(args) => crate::commands::inspect::run(args),
         Command::Search(args) => crate::commands::search::run(args),
+        Command::Source(args) => crate::commands::source::run(args),
         Command::Status(args) => crate::commands::status::run(args),
     }
 }

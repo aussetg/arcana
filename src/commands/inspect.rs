@@ -157,7 +157,7 @@ pub(crate) fn load_index_corpus_generation_id(index_generation_dir: &Path) -> Re
     Ok(manifest.built_from.corpus_generation_id)
 }
 
-fn resolve_document_generation_dir(
+pub(crate) fn resolve_document_generation_dir(
     workspace: &Path,
     corpus_generation: Option<&str>,
     corpus: Option<&str>,

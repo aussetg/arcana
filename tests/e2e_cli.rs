@@ -644,3 +644,130 @@ fn config_cli_supports_path_init_and_json() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn source_aa_download_cli_supports_document_and_exact_lookup() {
+    use std::sync::mpsc;
+    use std::thread;
+    use tiny_http::{Method, Response, Server};
+
+    let root = unique_temp_dir("source-aa-download");
+    let workspace = root.join("workspace");
+    let downloads = root.join("downloads");
+    let shard = root.join("aarecords__0.json.gz");
+    write_gz_shard_from_fixture("sample_records.ndjson", &shard);
+
+    run_ok(&[
+        "ingest",
+        "aa",
+        "--use",
+        "--input",
+        root.to_str().unwrap(),
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+    ]);
+
+    run_ok(&[
+        "index",
+        "build",
+        "--use",
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ]);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let server = Server::http(address).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let file_bytes = b"not-the-real-book".to_vec();
+
+    let handle = thread::spawn(move || {
+        for _ in 0..4 {
+            let request = server.recv().unwrap();
+            match request.url() {
+                "/dyn/api/fast_download.json?md5=c84811df7468e86be9e2b9e325326fd0&key=test-key" => {
+                    assert_eq!(request.method(), &Method::Get);
+                    let response = Response::from_string(format!(
+                        "{{\"download_url\":\"http://{address}/files/book.pdf\",\"error\":null}}"
+                    ))
+                    .with_status_code(200);
+                    request.respond(response).unwrap();
+                }
+                "/files/book.pdf" => {
+                    assert_eq!(request.method(), &Method::Get);
+                    request
+                        .respond(Response::from_data(file_bytes.clone()).with_status_code(200))
+                        .unwrap();
+                }
+                other => panic!("unexpected request path: {other}"),
+            }
+        }
+        tx.send(()).unwrap();
+    });
+
+    let api_url = format!("http://{address}/dyn/api/fast_download.json");
+    let download_out = run_ok_with_env(
+        &[
+            "source",
+            "aa",
+            "download",
+            "aa:aa-nof1-1",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--output-dir",
+            downloads.to_str().unwrap(),
+            "--api-url",
+            &api_url,
+        ],
+        &[("ANNAS_ARCHIVE_SECRET_KEY", "test-key")],
+        &[],
+    );
+    assert!(download_out.contains("downloaded:"));
+    assert!(download_out.contains("document_id: aa:aa-nof1-1"));
+
+    let mut downloaded_files: Vec<_> = fs::read_dir(&downloads)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    downloaded_files.sort();
+    assert_eq!(downloaded_files.len(), 1);
+    assert_eq!(
+        fs::read(&downloaded_files[0]).unwrap(),
+        b"not-the-real-book"
+    );
+
+    let download_json = run_ok_with_env(
+        &[
+            "source",
+            "aa",
+            "download",
+            "isbn:9789401771993",
+            "--json",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--output-dir",
+            downloads.to_str().unwrap(),
+            "--output-name",
+            "second.pdf",
+            "--api-url",
+            &api_url,
+        ],
+        &[("ANNAS_ARCHIVE_SECRET_KEY", "test-key")],
+        &[],
+    );
+    let download_value: Value = serde_json::from_str(&download_json).unwrap();
+    assert_eq!(download_value["kind"], "source_download_report");
+    assert_eq!(download_value["document"]["document_id"], "aa:aa-nof1-1");
+    assert_eq!(download_value["outcome"]["status"], "downloaded");
+
+    let second_file = downloads.join("second.pdf");
+    assert_eq!(fs::read(&second_file).unwrap(), b"not-the-real-book");
+
+    rx.recv().unwrap();
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(root);
+}

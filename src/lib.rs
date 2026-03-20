@@ -11,4 +11,5 @@ pub mod workspace;
 
 mod fsutil;
 mod normalize;
+mod source;
 mod subjects;

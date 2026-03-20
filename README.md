@@ -84,6 +84,16 @@ arcana doc aa:aa-llm-1
 arcana inspect doc aa:aa-llm-1
 ```
 
+Download from Anna's Archive:
+
+```sh
+export ANNAS_ARCHIVE_SECRET_KEY=...
+
+arcana source aa download aa:aa-nof1-1
+arcana source aa download isbn:9789401771993
+arcana source aa download --output-dir ~/Downloads/arcana aa:aa-nof1-1
+```
+
 Inspect and manage generations:
 
 ```sh
@@ -135,6 +145,12 @@ secret_key_env: "ANNAS_ARCHIVE_SECRET_KEY"
 fast_download_api_url: "https://annas-archive.gl/dyn/api/fast_download.json"
 ```
 
+Notes:
+
+- `secret_key_env` should point at your Anna fast-download key environment variable
+- `download_dir` is the default destination for `arcana source aa download`
+- `fast_download_api_url` is an override; when left at the legacy default, Arcana resolves current Anna mirrors from the Anna's Archive Wikipedia page and tries them in order
+
 Useful config commands:
 
 ```sh
@@ -154,6 +170,7 @@ arcana index build|list|show|use|rm ...
 arcana doc ...
 arcana inspect doc ...
 arcana search ...
+arcana source aa download ...
 arcana status
 ```
 
@@ -165,6 +182,7 @@ arcana status
 - `arcana index show --latest` — inspect the newest index generation
 - `arcana doc ...` — short path for normalized document inspection
 - `arcana search --show-doc ...` — search and inline normalized document inspection
+- `arcana source aa download ...` — download a document from Anna using document ids or exact selectors
 - `arcana status` — show the workspace current corpus and current index
 
 ## Benchmarking

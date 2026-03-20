@@ -30,7 +30,10 @@ enum IndexCommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct BuildArgs {
-    #[arg(long, help = "Expected corpus name; inferred from the source generation when omitted")]
+    #[arg(
+        long,
+        help = "Expected corpus name; inferred from the source generation when omitted"
+    )]
     pub corpus: Option<String>,
 
     #[arg(long, default_value = "tantivy")]
@@ -96,13 +99,22 @@ pub struct ShowArgs {
     #[arg(long, conflicts_with_all = ["generation", "current"])]
     pub latest: bool,
 
-    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current index family)"
+    )]
     pub corpus: Option<String>,
 
-    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index engine (defaults to the workspace current index family)"
+    )]
     pub engine: Option<String>,
 
-    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index kind (defaults to the workspace current index family)"
+    )]
     pub kind: Option<String>,
 
     #[arg(
@@ -121,13 +133,22 @@ pub struct RmArgs {
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current index family)"
+    )]
     pub corpus: Option<String>,
 
-    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index engine (defaults to the workspace current index family)"
+    )]
     pub engine: Option<String>,
 
-    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index kind (defaults to the workspace current index family)"
+    )]
     pub kind: Option<String>,
 
     #[arg(
@@ -146,13 +167,22 @@ pub struct UseArgs {
     #[arg(long, conflicts_with = "generation")]
     pub latest: bool,
 
-    #[arg(long, help = "Corpus name (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Corpus name (defaults to the workspace current index family)"
+    )]
     pub corpus: Option<String>,
 
-    #[arg(long, help = "Index engine (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index engine (defaults to the workspace current index family)"
+    )]
     pub engine: Option<String>,
 
-    #[arg(long, help = "Index kind (defaults to the workspace current index family)")]
+    #[arg(
+        long,
+        help = "Index kind (defaults to the workspace current index family)"
+    )]
     pub kind: Option<String>,
 
     #[arg(
