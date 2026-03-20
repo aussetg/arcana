@@ -148,11 +148,13 @@ fn run_list(args: ListArgs) -> Result<()> {
     for (path, manifest) in generations {
         let active = active_path.as_ref().is_some_and(|current| current == &path);
         let marker = if active { '*' } else { ' ' };
+        let size = crate::fsutil::human_size(crate::fsutil::tree_size(&path)?);
         println!(
-            "{marker} {} documents={} snapshots={} source={} generated_at={}",
+            "{marker} {} docs={} snapshots={} size={} source={} at={}",
             manifest.generation_id,
             manifest.stats.document_count,
             manifest.snapshots.len(),
+            size,
             manifest.source_adapter,
             manifest.generated_at,
         );
@@ -195,6 +197,10 @@ fn run_show(args: ShowArgs) -> Result<()> {
     println!("corpus: {}", manifest.corpus);
     println!("source_adapter: {}", manifest.source_adapter);
     println!("generated_at: {}", manifest.generated_at);
+    println!(
+        "disk_usage: {}",
+        crate::fsutil::human_size(crate::fsutil::tree_size(&generation_dir)?)
+    );
     println!("document_count: {}", manifest.stats.document_count);
     println!("identifier_count: {}", manifest.stats.identifier_count);
     println!("input_record_count: {}", manifest.stats.input_record_count);
@@ -206,12 +212,14 @@ fn run_show(args: ShowArgs) -> Result<()> {
     println!("snapshot_count: {}", manifest.snapshots.len());
 
     for snapshot in manifest.snapshots {
+        let snapshot_path = generation_dir.join(&snapshot.path);
         println!(
-            "snapshot: {} format={} compression={} documents={}",
+            "snapshot: {} format={} compression={} documents={} size={}",
             snapshot.path,
             snapshot.format,
             snapshot.compression.unwrap_or_else(|| "none".to_string()),
             snapshot.document_count,
+            crate::fsutil::human_size(fs::metadata(&snapshot_path)?.len()),
         );
     }
 
@@ -457,116 +465,4 @@ fn replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::{ListArgs, RmArgs, ShowArgs, UseArgs, run_list, run_rm, run_show, run_use};
-
-    fn unique_temp_dir(name: &str) -> std::path::PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("arcana-corpus-test-{name}-{nonce}"));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn activates_corpus_generation_with_current_symlink() {
-        let workspace = unique_temp_dir("workspace");
-        let generation = workspace.join("corpora/library/generations/corp_test");
-        fs::create_dir_all(&generation).unwrap();
-        fs::write(
-            generation.join("manifest.yaml"),
-            "manifest_kind: corpus_generation\ngenerated_at: 2026-03-19T12:00:00Z\ngeneration_id: corp_test\ncorpus: library\nsource_adapter: aa\nstats:\n  document_count: 1\n  identifier_count: 0\n  input_record_count: 1\n  dropped_record_count: 0\n  warning_count: 0\nsnapshots:\n  - path: snapshots/part-00000.ndjson\n    format: ndjson\n    compression: null\n    document_count: 1\n",
-        )
-        .unwrap();
-
-        run_use(UseArgs {
-            generation: Some("corp_test".into()),
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-
-        let current = workspace.join("corpora/library/current");
-        let target = fs::read_link(&current).unwrap();
-        assert_eq!(target, generation);
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lists_and_shows_corpus_generations() {
-        let workspace = unique_temp_dir("workspace-list-show");
-        let generation = workspace.join("corpora/library/generations/corp_test");
-        fs::create_dir_all(&generation).unwrap();
-        fs::write(
-            generation.join("manifest.yaml"),
-            "manifest_kind: corpus_generation\ngenerated_at: 2026-03-19T12:00:00Z\ngeneration_id: corp_test\ncorpus: library\nsource_adapter: aa\nstats:\n  document_count: 2\n  identifier_count: 3\n  input_record_count: 2\n  dropped_record_count: 0\n  warning_count: 0\nsnapshots:\n  - path: snapshots/part-00000.ndjson\n    format: ndjson\n    compression: null\n    document_count: 2\n",
-        )
-        .unwrap();
-
-        run_use(UseArgs {
-            generation: Some("corp_test".into()),
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-
-        run_list(ListArgs {
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-        })
-        .unwrap();
-
-        run_show(ShowArgs {
-            generation: Some("corp_test".into()),
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-
-        run_show(ShowArgs {
-            generation: None,
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: true,
-        })
-        .unwrap();
-
-        run_use(UseArgs {
-            generation: None,
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: true,
-        })
-        .unwrap();
-
-        let inactive = workspace.join("corpora/library/generations/corp_old");
-        fs::create_dir_all(&inactive).unwrap();
-        fs::write(
-            inactive.join("manifest.yaml"),
-            "manifest_kind: corpus_generation\ngenerated_at: 2026-03-18T12:00:00Z\ngeneration_id: corp_old\ncorpus: library\nsource_adapter: aa\nstats:\n  document_count: 1\n  identifier_count: 0\n  input_record_count: 1\n  dropped_record_count: 0\n  warning_count: 0\nsnapshots:\n  - path: snapshots/part-00000.ndjson\n    format: ndjson\n    compression: null\n    document_count: 1\n",
-        )
-        .unwrap();
-
-        run_rm(RmArgs {
-            generation: Some("corp_old".into()),
-            corpus: "library".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-        assert!(!inactive.exists());
-
-        let _ = fs::remove_dir_all(workspace);
-    }
 }

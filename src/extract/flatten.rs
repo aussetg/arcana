@@ -3,7 +3,10 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::model::{ExactCode, ExtractedRecord, FlatRecord};
+use crate::{
+    model::{ExactCode, ExtractedRecord, FlatRecord},
+    normalize, subjects,
+};
 
 const EXACT_CODE_KINDS: &[&str] = &["md5", "isbn10", "isbn13", "doi", "oclc", "ol", "zlib"];
 
@@ -120,6 +123,50 @@ enum RawValue {
     Array(Vec<RawValue>),
 }
 
+impl normalize::ScalarValue for RawValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::UInt(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn parse_document_bytes(bytes: &mut [u8]) -> Result<ExtractedRecord> {
     let document: SourceDocument = simd_json::serde::from_slice(bytes)?;
     flatten_document(document)
@@ -131,7 +178,8 @@ fn flatten_document(document: SourceDocument) -> Result<ExtractedRecord> {
     let unified = source.file_unified_data.as_ref();
     let identifiers = unified.and_then(|data| data.identifiers_unified.as_ref());
 
-    let aa_id = first_trimmed_string(source.id.as_ref()).context("missing _source.id")?;
+    let aa_id =
+        normalize::first_trimmed_string_of(source.id.as_ref()).context("missing _source.id")?;
 
     let record = FlatRecord {
         aa_id,
@@ -158,7 +206,7 @@ fn flatten_document(document: SourceDocument) -> Result<ExtractedRecord> {
             unified.and_then(|value| value.classifications_unified.as_ref()),
         ),
         description: first_description(search, unified),
-        year: parse_year(search.and_then(|value| value.search_year.as_ref())),
+        year: normalize::parse_year_of(search.and_then(|value| value.search_year.as_ref())),
         language: preferred_text(
             search.and_then(|value| value.search_most_likely_language_code.as_ref()),
             unified.and_then(|value| value.most_likely_language_codes.as_ref()),
@@ -176,19 +224,23 @@ fn flatten_document(document: SourceDocument) -> Result<ExtractedRecord> {
             search.and_then(|value| value.search_added_date.as_ref()),
             unified.and_then(|value| value.added_date_best.as_ref()),
         ),
-        primary_source: first_clean_text(
+        primary_source: normalize::first_clean_text_of(
             search.and_then(|value| value.search_record_primary_source.as_ref()),
         ),
-        score_base_rank: parse_i64(search.and_then(|value| value.search_score_base_rank.as_ref())),
-        cover_url: first_clean_text(unified.and_then(|value| value.cover_url_best.as_ref())),
+        score_base_rank: normalize::parse_i64_of(
+            search.and_then(|value| value.search_score_base_rank.as_ref()),
+        ),
+        cover_url: normalize::first_clean_text_of(
+            unified.and_then(|value| value.cover_url_best.as_ref()),
+        ),
         original_filename: preferred_text(
             search.and_then(|value| value.search_original_filename.as_ref()),
             unified.and_then(|value| value.original_filename_best.as_ref()),
         ),
-        has_aa_downloads: parse_bool_flag(
+        has_aa_downloads: normalize::parse_bool_flag_of(
             unified.and_then(|value| value.has_aa_downloads.as_ref()),
         ),
-        has_torrent_paths: parse_bool_flag(
+        has_torrent_paths: normalize::parse_bool_flag_of(
             unified.and_then(|value| value.has_torrent_paths.as_ref()),
         ),
     };
@@ -203,30 +255,45 @@ fn first_description(
     search: Option<&SearchOnlyFields>,
     unified: Option<&FileUnifiedData>,
 ) -> Option<String> {
-    first_present([
-        first_clean_text(unified.and_then(|value| value.stripped_description_best.as_ref())),
-        join_parts(
-            cleaned_texts(unified.and_then(|value| value.stripped_description_additional.as_ref())),
+    [
+        normalize::first_clean_text_of(
+            unified.and_then(|value| value.stripped_description_best.as_ref()),
+        ),
+        normalize::join_parts(
+            normalize::cleaned_texts_of(
+                unified.and_then(|value| value.stripped_description_additional.as_ref()),
+            ),
             "\n\n",
         ),
-        first_clean_text(search.and_then(|value| value.search_description_comments.as_ref())),
-    ])
+        normalize::first_clean_text_of(
+            search.and_then(|value| value.search_description_comments.as_ref()),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
 }
 
 fn first_filesize(
     search: Option<&SearchOnlyFields>,
     unified: Option<&FileUnifiedData>,
 ) -> Option<i64> {
-    parse_i64(search.and_then(|value| value.search_filesize.as_ref()))
-        .or_else(|| parse_i64(unified.and_then(|value| value.filesize_best.as_ref())))
+    normalize::parse_i64_of(search.and_then(|value| value.search_filesize.as_ref()))
+        .or_else(|| normalize::parse_i64_of(unified.and_then(|value| value.filesize_best.as_ref())))
 }
 
 fn preferred_text(search: Option<&RawValue>, unified: Option<&RawValue>) -> Option<String> {
-    first_present([first_clean_text(search), first_clean_text(unified)])
+    [
+        normalize::first_clean_text_of(search),
+        normalize::first_clean_text_of(unified),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
 }
 
 fn first_identifier(identifiers: Option<&IdentifiersUnified>, kind: &str) -> Option<String> {
-    first_trimmed_string(identifiers?.get(kind))
+    normalize::first_trimmed_string_of(identifiers?.get(kind))
 }
 
 fn extract_codes(identifiers: Option<&IdentifiersUnified>) -> Vec<ExactCode> {
@@ -243,7 +310,7 @@ fn extract_codes(identifiers: Option<&IdentifiersUnified>) -> Vec<ExactCode> {
 
         let mut seen = HashSet::new();
 
-        for value in trimmed_strings(Some(value)) {
+        for value in normalize::trimmed_strings_of(Some(value)) {
             if seen.insert(value.clone()) {
                 codes.push(ExactCode {
                     kind: (*kind).to_string(),
@@ -257,211 +324,5 @@ fn extract_codes(identifiers: Option<&IdentifiersUnified>) -> Vec<ExactCode> {
 }
 
 fn synthesize_subjects(classifications: Option<&ClassificationsUnified>) -> Option<String> {
-    let classifications = classifications?;
-
-    let mut seen = HashSet::new();
-    let mut subjects = Vec::new();
-
-    for values in classifications.subject_values() {
-        for subject in cleaned_texts(values) {
-            if !looks_human_meaningful(&subject) {
-                continue;
-            }
-
-            let normalized = subject.to_ascii_lowercase();
-            if seen.insert(normalized) {
-                subjects.push(subject);
-            }
-        }
-    }
-
-    join_parts(subjects, " ; ")
-}
-
-fn looks_human_meaningful(value: &str) -> bool {
-    if value.len() > 300 || !value.chars().any(|ch| ch.is_alphabetic()) {
-        return false;
-    }
-
-    let lower = value.to_ascii_lowercase();
-
-    if lower.contains("://")
-        || lower.contains(".torrent")
-        || value.starts_with('/')
-        || value.starts_with("./")
-        || value.starts_with("../")
-        || value.starts_with("~/")
-        || value.contains('\\')
-    {
-        return false;
-    }
-
-    !looks_like_hash(value)
-}
-
-fn looks_like_hash(value: &str) -> bool {
-    value.len() >= 16 && value.chars().all(|ch| ch.is_ascii_hexdigit())
-}
-
-fn clean_text(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(input.len());
-
-    for part in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(part);
-    }
-
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn trim_to_option(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn cleaned_texts(value: Option<&RawValue>) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_cleaned_texts(value, &mut out);
-    out
-}
-
-fn trimmed_strings(value: Option<&RawValue>) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_trimmed_strings(value, &mut out);
-    out
-}
-
-fn first_clean_text(value: Option<&RawValue>) -> Option<String> {
-    match value? {
-        RawValue::String(text) => clean_text(text),
-        RawValue::Int(number) => Some(number.to_string()),
-        RawValue::UInt(number) => Some(number.to_string()),
-        RawValue::Float(number) => Some(number.to_string()),
-        RawValue::Bool(flag) => Some(flag.to_string()),
-        RawValue::Array(values) => values
-            .iter()
-            .find_map(|value| first_clean_text(Some(value))),
-    }
-}
-
-fn first_trimmed_string(value: Option<&RawValue>) -> Option<String> {
-    match value? {
-        RawValue::String(text) => trim_to_option(text),
-        RawValue::Int(number) => Some(number.to_string()),
-        RawValue::UInt(number) => Some(number.to_string()),
-        RawValue::Float(number) => Some(number.to_string()),
-        RawValue::Bool(flag) => Some(flag.to_string()),
-        RawValue::Array(values) => values
-            .iter()
-            .find_map(|value| first_trimmed_string(Some(value))),
-    }
-}
-
-fn first_present<I>(values: I) -> Option<String>
-where
-    I: IntoIterator<Item = Option<String>>,
-{
-    values.into_iter().flatten().next()
-}
-
-fn join_parts(parts: Vec<String>, separator: &str) -> Option<String> {
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(separator))
-    }
-}
-
-fn parse_i64(value: Option<&RawValue>) -> Option<i64> {
-    match value? {
-        RawValue::Int(number) => Some(*number),
-        RawValue::UInt(number) => i64::try_from(*number).ok(),
-        RawValue::Float(number) => {
-            if number.fract() == 0.0 {
-                Some(*number as i64)
-            } else {
-                None
-            }
-        }
-        RawValue::String(text) => text.trim().parse().ok(),
-        RawValue::Bool(flag) => Some(i64::from(*flag)),
-        RawValue::Array(values) => values.iter().find_map(|value| parse_i64(Some(value))),
-    }
-}
-
-fn parse_year(value: Option<&RawValue>) -> Option<i32> {
-    let text = first_trimmed_string(value)?;
-
-    if text.len() != 4 || !text.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-
-    text.parse().ok()
-}
-
-fn parse_bool_flag(value: Option<&RawValue>) -> Option<i64> {
-    match value? {
-        RawValue::Bool(flag) => Some(i64::from(*flag)),
-        RawValue::Int(number) => Some(i64::from(*number != 0)),
-        RawValue::UInt(number) => Some(i64::from(*number != 0)),
-        RawValue::Float(number) => Some(i64::from(*number != 0.0)),
-        RawValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" => Some(1),
-            "0" | "false" | "no" => Some(0),
-            _ => None,
-        },
-        RawValue::Array(values) => values.iter().find_map(|value| parse_bool_flag(Some(value))),
-    }
-}
-
-fn collect_cleaned_texts(value: Option<&RawValue>, out: &mut Vec<String>) {
-    let Some(value) = value else {
-        return;
-    };
-
-    match value {
-        RawValue::String(text) => {
-            if let Some(text) = clean_text(text) {
-                out.push(text);
-            }
-        }
-        RawValue::Int(number) => out.push(number.to_string()),
-        RawValue::UInt(number) => out.push(number.to_string()),
-        RawValue::Float(number) => out.push(number.to_string()),
-        RawValue::Bool(flag) => out.push(flag.to_string()),
-        RawValue::Array(values) => {
-            for value in values {
-                collect_cleaned_texts(Some(value), out);
-            }
-        }
-    }
-}
-
-fn collect_trimmed_strings(value: Option<&RawValue>, out: &mut Vec<String>) {
-    let Some(value) = value else {
-        return;
-    };
-
-    match value {
-        RawValue::String(text) => {
-            if let Some(text) = trim_to_option(text) {
-                out.push(text);
-            }
-        }
-        RawValue::Int(number) => out.push(number.to_string()),
-        RawValue::UInt(number) => out.push(number.to_string()),
-        RawValue::Float(number) => out.push(number.to_string()),
-        RawValue::Bool(flag) => out.push(flag.to_string()),
-        RawValue::Array(values) => {
-            for value in values {
-                collect_trimmed_strings(Some(value), out);
-            }
-        }
-    }
+    subjects::collect(classifications?.subject_values())
 }

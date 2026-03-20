@@ -42,12 +42,17 @@ pub fn run_json<F>(command: &str, json: bool, f: F) -> Result<()>
 where
     F: FnOnce() -> Result<()>,
 {
-    match f() {
+    let result = f();
+
+    if !json {
+        return result;
+    }
+
+    match result {
         Ok(()) => Ok(()),
-        Err(error) if json => {
+        Err(error) => {
             print_json(command, &error)?;
             Err(already_reported())
         }
-        Err(error) => Err(error),
     }
 }

@@ -217,11 +217,13 @@ fn run_list(args: ListArgs) -> Result<()> {
     for (path, manifest) in generations {
         let active = active_path.as_ref().is_some_and(|current| current == &path);
         let marker = if active { '*' } else { ' ' };
+        let size = crate::fsutil::human_size(crate::fsutil::tree_size(&path)?);
         println!(
-            "{marker} {} documents={} snapshots={} built_from={} generated_at={}",
+            "{marker} {} docs={} snapshots={} size={} built_from={} at={}",
             manifest.generation_id,
             manifest.stats.document_count,
             manifest.stats.snapshot_count,
+            size,
             manifest.built_from.corpus_generation_id,
             manifest.generated_at,
         );
@@ -266,6 +268,10 @@ fn run_show(args: ShowArgs) -> Result<()> {
     println!("engine: {}", manifest.engine);
     println!("index_kind: {}", manifest.index_kind);
     println!("generated_at: {}", manifest.generated_at);
+    println!(
+        "disk_usage: {}",
+        crate::fsutil::human_size(crate::fsutil::tree_size(&generation_dir)?)
+    );
     println!(
         "corpus_generation_id: {}",
         manifest.built_from.corpus_generation_id
@@ -771,192 +777,4 @@ struct IndexPolicy {
 struct IndexStats {
     document_count: usize,
     snapshot_count: usize,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::{
-        BuildArgs, ListArgs, RmArgs, ShowArgs, UseArgs, run_build, run_list, run_rm, run_show,
-        run_use,
-    };
-
-    fn unique_temp_dir(name: &str) -> std::path::PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("arcana-index-cmd-test-{name}-{nonce}"));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn sample_doc() -> String {
-        serde_json::json!({
-            "document_id": "aa:123",
-            "source": {
-                "adapter": "aa",
-                "record_id": "123",
-                "namespace": "aa",
-                "primary_source": "libgen",
-                "record_kind_hint": null
-            },
-            "identifiers": [],
-            "bibliographic": {
-                "title": "Causal Inference for Search",
-                "authors_display": "A. Author",
-                "authors": ["A. Author"],
-                "publisher_or_venue": "Example Press",
-                "edition": null,
-                "subjects": ["information retrieval"],
-                "description": "ranking and causal inference",
-                "year": 2024,
-                "language_codes": ["en"],
-                "document_kind_hint": "book"
-            },
-            "format": {
-                "extension": "pdf",
-                "content_type": "book_nonfiction",
-                "filesize_bytes": null,
-                "original_filename": null,
-                "cover_url": null
-            },
-            "source_hints": null,
-            "ranking_hints": {
-                "source_rank": 10
-            }
-        })
-        .to_string()
-    }
-
-    #[test]
-    fn builds_and_activates_index_generation() {
-        let workspace = unique_temp_dir("workspace");
-        let corpus_generation = workspace.join("corpora/library/generations/corp_test");
-        fs::create_dir_all(corpus_generation.join("snapshots")).unwrap();
-        fs::write(
-            corpus_generation.join("manifest.yaml"),
-            "manifest_kind: corpus_generation\ngeneration_id: corp_test\nsource_adapter: aa\nnormalization:\n  document_schema_marker: normalized-document/books-papers\nsnapshots:\n  - path: snapshots/part-00000.ndjson\n",
-        )
-        .unwrap();
-        fs::write(
-            corpus_generation.join("snapshots/part-00000.ndjson"),
-            format!("{}\n", sample_doc()),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            &corpus_generation,
-            workspace.join("corpora/library/current"),
-        )
-        .unwrap();
-
-        run_build(BuildArgs {
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            generation: None,
-            workspace: Some(workspace.clone()),
-            jobs: Some(1),
-            writer_threads: Some(1),
-            writer_memory_mb: 64,
-            use_after_build: false,
-        })
-        .unwrap();
-
-        let generations_dir =
-            workspace.join("indexes/library/tantivy/document_lexical/generations");
-        let generation = fs::read_dir(&generations_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert!(generation.join("manifest.yaml").exists());
-        assert!(generation.join("index/meta.json").exists());
-
-        let generation_name = generation
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        run_use(UseArgs {
-            generation: Some(generation_name),
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-
-        let current = workspace.join("indexes/library/tantivy/document_lexical/current");
-        let target = fs::read_link(current).unwrap();
-        assert_eq!(target, generation);
-
-        run_list(ListArgs {
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-        })
-        .unwrap();
-
-        run_show(ShowArgs {
-            generation: Some(
-                generation
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-            latest: false,
-        })
-        .unwrap();
-
-        run_show(ShowArgs {
-            generation: None,
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-            latest: true,
-        })
-        .unwrap();
-
-        run_use(UseArgs {
-            generation: None,
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-            latest: true,
-        })
-        .unwrap();
-
-        let old_generation = generations_dir.join("idx_old");
-        fs::create_dir_all(old_generation.join("index")).unwrap();
-        fs::write(
-            old_generation.join("manifest.yaml"),
-            "manifest_kind: index_generation\nmanifest_schema: arcana.manifest/index-generation\ngenerated_at: 2026-03-18T12:00:00Z\ngeneration_id: idx_old\ncorpus: library\ncreated_by:\n  arcana_build: test\n  command: test\nengine: tantivy\nindex_kind: document_lexical\nbuilt_from:\n  corpus_generation_id: corp_test\n  source_adapter: aa\n  document_schema_marker: normalized-document/books-papers\nindex_policy:\n  index_schema_marker: tantivy/document_lexical/v1\n  analyzer_marker: tantivy/default\n  ranking_marker: bm25/default\nstats:\n  document_count: 1\n  snapshot_count: 1\n",
-        )
-        .unwrap();
-
-        run_rm(RmArgs {
-            generation: Some("idx_old".into()),
-            latest: false,
-            corpus: "library".into(),
-            engine: "tantivy".into(),
-            kind: "document_lexical".into(),
-            workspace: Some(workspace.clone()),
-        })
-        .unwrap();
-        assert!(!old_generation.exists());
-
-        let _ = fs::remove_dir_all(workspace);
-    }
 }

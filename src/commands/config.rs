@@ -2,6 +2,7 @@ use std::fs;
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
+use serde_json::json;
 
 #[derive(Debug, Args)]
 pub struct ConfigArgs {
@@ -34,7 +35,12 @@ fn run_inner(args: ConfigArgs) -> Result<()> {
         Some(ConfigCommand::Path) => {
             let path = crate::config::config_file_path()?;
             if args.json {
-                crate::output::config::print_json_path(&path, path.exists())
+                crate::output::report::print_json(&json!({
+                    "report_version": crate::output::report::REPORT_VERSION,
+                    "kind": "config_path_report",
+                    "path": path.display().to_string(),
+                    "exists": path.exists(),
+                }))
             } else {
                 println!("{}", path.display());
                 Ok(())
@@ -68,7 +74,13 @@ fn run_init(args: ConfigInitArgs, json: bool) -> Result<()> {
 
     crate::config::save(&path, &crate::config::starter()?)?;
     if json {
-        crate::output::config::print_json_init(&path, overwritten)
+        crate::output::report::print_json(&json!({
+            "report_version": crate::output::report::REPORT_VERSION,
+            "kind": "config_init_report",
+            "path": path.display().to_string(),
+            "created": true,
+            "overwritten": overwritten,
+        }))
     } else {
         println!("wrote config: {}", path.display());
         Ok(())

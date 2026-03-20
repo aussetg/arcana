@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
+#[cfg(test)]
 use serde_json::Value;
 
-use crate::normalize;
+use crate::normalize::{self, ScalarValue};
 
+#[cfg(test)]
 const SUBJECT_KEYS: &[&str] = &[
     "openlib_subject",
     "zlib_category_name",
@@ -14,16 +16,23 @@ const SUBJECT_KEYS: &[&str] = &[
     "nexusstc_tag",
 ];
 
+#[cfg(test)]
 pub fn synthesize(classifications: Option<&Value>) -> Option<String> {
     let Some(classifications) = classifications.and_then(Value::as_object) else {
         return None;
     };
 
+    collect(SUBJECT_KEYS.iter().map(|key| classifications.get(*key)))
+}
+
+pub(crate) fn collect<'a, V: ScalarValue + 'a>(
+    groups: impl IntoIterator<Item = Option<&'a V>>,
+) -> Option<String> {
     let mut seen = HashSet::new();
     let mut subjects = Vec::new();
 
-    for key in SUBJECT_KEYS {
-        for subject in normalize::cleaned_texts(classifications.get(*key)) {
+    for values in groups {
+        for subject in normalize::cleaned_texts_of(values) {
             if !looks_human_meaningful(&subject) {
                 continue;
             }

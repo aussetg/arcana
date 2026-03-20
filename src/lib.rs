@@ -5,8 +5,10 @@ pub mod corpus;
 pub mod extract;
 pub mod index;
 pub mod model;
-pub mod normalize;
 pub mod output;
 pub mod query;
-pub mod subjects;
 pub mod workspace;
+
+mod fsutil;
+mod normalize;
+mod subjects;

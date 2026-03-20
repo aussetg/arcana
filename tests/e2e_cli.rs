@@ -36,6 +36,18 @@ fn write_gz_shard_from_fixture(fixture_name: &str, output_path: &Path) {
     encoder.finish().unwrap();
 }
 
+fn write_gz_shard_lines(output_path: &Path, lines: &[String]) {
+    let file = fs::File::create(output_path).unwrap();
+    let mut encoder = GzEncoder::new(file, Compression::default());
+    use std::io::Write;
+
+    for line in lines {
+        writeln!(encoder, "{line}").unwrap();
+    }
+
+    encoder.finish().unwrap();
+}
+
 fn run_ok(args: &[&str]) -> String {
     let output = Command::new(bin()).args(args).output().unwrap();
     assert!(
@@ -150,6 +162,72 @@ fn ingest_and_activate_corpus_generation_cli_end_to_end() {
         "library",
     ]);
     assert!(use_latest_out.contains("active corpus generation"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn ingest_parallel_shards_keeps_snapshot_inventory_stable() {
+    let root = unique_temp_dir("ingest-parallel-order");
+    let workspace = root.join("workspace");
+
+    for (index, record_id) in [(0, "123"), (1, "456")] {
+        let shard = root.join(format!("aarecords__{index}.json.gz"));
+        write_gz_shard_lines(
+            &shard,
+            &[serde_json::json!({
+                "_source": {
+                    "id": record_id,
+                    "search_only_fields": {
+                        "search_title": format!("Title {record_id}")
+                    },
+                    "file_unified_data": {
+                        "identifiers_unified": {}
+                    }
+                }
+            })
+            .to_string()],
+        );
+    }
+
+    run_ok(&[
+        "ingest",
+        "aa",
+        "--input",
+        root.to_str().unwrap(),
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--corpus",
+        "library",
+        "--jobs",
+        "2",
+        "--snapshot-max-documents",
+        "1",
+    ]);
+
+    let generation = fs::read_dir(workspace.join("corpora/library/generations"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(generation.join("manifest.yaml")).unwrap())
+            .unwrap();
+
+    let snapshot_paths: Vec<_> = manifest["snapshots"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        snapshot_paths,
+        vec![
+            "snapshots/shard-00000-part-00000.ndjson".to_string(),
+            "snapshots/shard-00001-part-00000.ndjson".to_string(),
+        ]
+    );
 
     let _ = fs::remove_dir_all(root);
 }

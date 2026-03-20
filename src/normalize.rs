@@ -1,76 +1,121 @@
 use serde_json::Value;
 
-pub fn clean_text(input: &str) -> Option<String> {
-    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+pub trait ScalarValue: Sized {
+    fn as_str(&self) -> Option<&str> {
         None
-    } else {
-        Some(collapsed)
     }
+
+    fn as_i64(&self) -> Option<i64> {
+        None
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        None
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        None
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        None
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        None
+    }
+}
+
+impl ScalarValue for Value {
+    fn as_str(&self) -> Option<&str> {
+        self.as_str()
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        self.as_i64()
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        self.as_u64()
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        self.as_f64()
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        self.as_bool()
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        self.as_array().map(Vec::as_slice)
+    }
+}
+
+pub fn clean_text(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+
+    for part in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 pub fn trim_to_option(input: &str) -> Option<String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-pub fn raw_strings(value: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_raw_strings(value, &mut out);
-    out
-}
-
-pub fn cleaned_texts(value: Option<&Value>) -> Vec<String> {
-    raw_strings(value)
-        .into_iter()
-        .filter_map(|value| clean_text(&value))
-        .collect()
-}
-
-pub fn trimmed_strings(value: Option<&Value>) -> Vec<String> {
-    raw_strings(value)
-        .into_iter()
-        .filter_map(|value| trim_to_option(&value))
-        .collect()
-}
-
-pub fn first_clean_text(value: Option<&Value>) -> Option<String> {
-    cleaned_texts(value).into_iter().next()
-}
-
-pub fn first_trimmed_string(value: Option<&Value>) -> Option<String> {
-    trimmed_strings(value).into_iter().next()
-}
-
-pub fn first_present<I>(values: I) -> Option<String>
-where
-    I: IntoIterator<Item = Option<String>>,
-{
-    values.into_iter().flatten().next()
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn join_parts(parts: Vec<String>, separator: &str) -> Option<String> {
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(separator))
-    }
+    (!parts.is_empty()).then(|| parts.join(separator))
 }
 
-pub fn parse_i64(value: Option<&Value>) -> Option<i64> {
-    match value? {
-        Value::Number(number) => number.as_i64(),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
+pub(crate) fn cleaned_texts_of<V: ScalarValue>(value: Option<&V>) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_strings_of(value, &mut out, clean_text);
+    out
 }
 
-pub fn parse_year(value: Option<&Value>) -> Option<i32> {
-    let text = first_trimmed_string(value)?;
+pub(crate) fn trimmed_strings_of<V: ScalarValue>(value: Option<&V>) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_strings_of(value, &mut out, trim_to_option);
+    out
+}
+
+pub(crate) fn first_clean_text_of<V: ScalarValue>(value: Option<&V>) -> Option<String> {
+    first_string_of(value, clean_text)
+}
+
+pub(crate) fn first_trimmed_string_of<V: ScalarValue>(value: Option<&V>) -> Option<String> {
+    first_string_of(value, trim_to_option)
+}
+
+pub(crate) fn parse_i64_of<V: ScalarValue>(value: Option<&V>) -> Option<i64> {
+    let value = value?;
+
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| n.try_into().ok()))
+        .or_else(|| match value.as_f64() {
+            Some(number) if number.fract() == 0.0 => Some(number as i64),
+            _ => None,
+        })
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .or_else(|| value.as_bool().map(i64::from))
+        .or_else(|| {
+            value
+                .as_array()?
+                .iter()
+                .find_map(|value| parse_i64_of(Some(value)))
+        })
+}
+
+pub(crate) fn parse_year_of<V: ScalarValue>(value: Option<&V>) -> Option<i32> {
+    let text = first_trimmed_string_of(value)?;
 
     if text.len() != 4 || !text.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
@@ -79,35 +124,111 @@ pub fn parse_year(value: Option<&Value>) -> Option<i32> {
     text.parse().ok()
 }
 
-pub fn parse_bool_flag(value: Option<&Value>) -> Option<i64> {
-    match value? {
-        Value::Bool(flag) => Some(i64::from(*flag)),
-        Value::Number(number) => number.as_i64().map(|n| i64::from(n != 0)),
-        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" => Some(1),
-            "0" | "false" | "no" => Some(0),
-            _ => None,
-        },
-        _ => None,
-    }
+pub(crate) fn parse_bool_flag_of<V: ScalarValue>(value: Option<&V>) -> Option<i64> {
+    let value = value?;
+
+    value
+        .as_bool()
+        .map(i64::from)
+        .or_else(|| parse_i64_of(Some(value)).map(|number| i64::from(number != 0)))
+        .or_else(
+            || match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(1),
+                "0" | "false" | "no" => Some(0),
+                _ => None,
+            },
+        )
+        .or_else(|| {
+            value
+                .as_array()?
+                .iter()
+                .find_map(|value| parse_bool_flag_of(Some(value)))
+        })
 }
 
-fn collect_raw_strings(value: Option<&Value>, out: &mut Vec<String>) {
+fn first_string_of<V: ScalarValue>(
+    value: Option<&V>,
+    f: impl Copy + Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let Some(value) = value else {
+        return None;
+    };
+
+    if let Some(text) = value.as_str() {
+        return f(text);
+    }
+
+    if let Some(number) = value.as_i64() {
+        return f(&number.to_string());
+    }
+
+    if let Some(number) = value.as_u64() {
+        return f(&number.to_string());
+    }
+
+    if let Some(number) = value.as_f64() {
+        return f(&number.to_string());
+    }
+
+    if let Some(flag) = value.as_bool() {
+        return f(if flag { "true" } else { "false" });
+    }
+
+    value.as_array().and_then(|values| {
+        values
+            .iter()
+            .find_map(|value| first_string_of(Some(value), f))
+    })
+}
+
+fn collect_strings_of<V: ScalarValue>(
+    value: Option<&V>,
+    out: &mut Vec<String>,
+    f: impl Copy + Fn(&str) -> Option<String>,
+) {
     let Some(value) = value else {
         return;
     };
 
-    match value {
-        Value::Null => {}
-        Value::String(text) => out.push(text.clone()),
-        Value::Number(number) => out.push(number.to_string()),
-        Value::Bool(flag) => out.push(flag.to_string()),
-        Value::Array(values) => {
-            for value in values {
-                collect_raw_strings(Some(value), out);
-            }
+    if let Some(text) = value.as_str() {
+        if let Some(value) = f(text) {
+            out.push(value);
         }
-        Value::Object(_) => {}
+        return;
+    }
+
+    if let Some(number) = value.as_i64() {
+        if let Some(value) = f(&number.to_string()) {
+            out.push(value);
+        }
+        return;
+    }
+
+    if let Some(number) = value.as_u64() {
+        if let Some(value) = f(&number.to_string()) {
+            out.push(value);
+        }
+        return;
+    }
+
+    if let Some(number) = value.as_f64() {
+        if let Some(value) = f(&number.to_string()) {
+            out.push(value);
+        }
+        return;
+    }
+
+    if let Some(flag) = value.as_bool() {
+        if let Some(value) = f(if flag { "true" } else { "false" }) {
+            out.push(value);
+        }
+        return;
+    }
+
+    if let Some(values) = value.as_array() {
+        for value in values {
+            collect_strings_of(Some(value), out, f);
+        }
     }
 }
 
@@ -116,8 +237,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        clean_text, first_clean_text, join_parts, parse_bool_flag, parse_i64, parse_year,
-        trimmed_strings,
+        clean_text, first_clean_text_of, join_parts, parse_bool_flag_of, parse_i64_of,
+        parse_year_of, trimmed_strings_of,
     };
 
     #[test]
@@ -131,24 +252,24 @@ mod tests {
     #[test]
     fn extracts_first_clean_text_from_arrays() {
         assert_eq!(
-            first_clean_text(Some(&json!(["  ", " first ", "second"]))),
+            first_clean_text_of(Some(&json!(["  ", " first ", "second"]))),
             Some("first".into())
         );
     }
 
     #[test]
     fn parses_scalar_types() {
-        assert_eq!(parse_i64(Some(&json!("42"))), Some(42));
-        assert_eq!(parse_year(Some(&json!("2024"))), Some(2024));
-        assert_eq!(parse_year(Some(&json!("2024?"))), None);
-        assert_eq!(parse_bool_flag(Some(&json!(true))), Some(1));
-        assert_eq!(parse_bool_flag(Some(&json!("no"))), Some(0));
+        assert_eq!(parse_i64_of(Some(&json!("42"))), Some(42));
+        assert_eq!(parse_year_of(Some(&json!("2024"))), Some(2024));
+        assert_eq!(parse_year_of(Some(&json!("2024?"))), None);
+        assert_eq!(parse_bool_flag_of(Some(&json!(true))), Some(1));
+        assert_eq!(parse_bool_flag_of(Some(&json!("no"))), Some(0));
     }
 
     #[test]
     fn trims_string_arrays() {
         assert_eq!(
-            trimmed_strings(Some(&json!(["  abc  ", "", " def "]))),
+            trimmed_strings_of(Some(&json!(["  abc  ", "", " def "]))),
             vec!["abc".to_string(), "def".to_string()]
         );
     }
