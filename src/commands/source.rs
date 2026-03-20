@@ -23,6 +23,7 @@ struct AaArgs {
 #[derive(Debug, Subcommand)]
 enum AaCommand {
     Download(AaDownloadArgs),
+    Mirrors(AaMirrorsArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -100,6 +101,22 @@ pub struct AaDownloadArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct AaMirrorsArgs {
+    #[arg(long, value_name = "URL", help = "Anna fast-download API URL override")]
+    api_url: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Wikipedia raw page URL override for Anna mirror discovery"
+    )]
+    wikipedia_raw_url: Option<String>,
+
+    #[arg(long, help = "Emit machine-readable JSON output")]
+    json: bool,
+}
+
 pub fn run(args: SourceArgs) -> Result<()> {
     run_inner(args)
 }
@@ -108,6 +125,7 @@ fn run_inner(args: SourceArgs) -> Result<()> {
     match args.command {
         SourceCommand::Aa(args) => match args.command {
             AaCommand::Download(args) => run_aa_download(args),
+            AaCommand::Mirrors(args) => run_aa_mirrors(args),
         },
     }
 }
@@ -145,6 +163,25 @@ fn run_aa_download(args: AaDownloadArgs) -> Result<()> {
             crate::output::report::print_json(&report)
         } else {
             crate::source::aa::print_text(&report);
+            Ok(())
+        }
+    })
+}
+
+fn run_aa_mirrors(args: AaMirrorsArgs) -> Result<()> {
+    let json = args.json;
+    crate::output::error::run_json("source aa mirrors", json, || {
+        let config = crate::config::resolve()?;
+        let report = crate::source::aa::resolve_mirrors(
+            &config,
+            args.api_url.as_deref(),
+            args.wikipedia_raw_url.as_deref(),
+        )?;
+
+        if json {
+            crate::output::report::print_json(&report)
+        } else {
+            crate::source::aa::print_mirrors_text(&report);
             Ok(())
         }
     })

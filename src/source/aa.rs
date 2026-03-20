@@ -138,6 +138,26 @@ pub enum DownloadStatus {
     AlreadyPresent,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MirrorReport {
+    pub report_version: u32,
+    pub kind: &'static str,
+    pub mode: MirrorResolutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wikipedia_raw_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_urls: Vec<String>,
+    pub api_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorResolutionMode {
+    ExplicitApiUrl,
+    ConfigApiUrl,
+    Wikipedia,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DownloadTransferResult {
     resumed_partial: bool,
@@ -154,6 +174,14 @@ struct ResolvedDocument {
 struct FastDownloadResolution {
     api_url_used: String,
     download_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMirrorSet {
+    mode: MirrorResolutionMode,
+    wikipedia_raw_url: Option<String>,
+    base_urls: Vec<String>,
+    api_urls: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,6 +240,37 @@ pub fn print_text(report: &DownloadReport) {
     }
 }
 
+pub fn resolve_mirrors(
+    config: &ResolvedConfig,
+    api_url: Option<&str>,
+    wikipedia_raw_url: Option<&str>,
+) -> Result<MirrorReport> {
+    let client = http_client()?;
+    let mirrors = resolve_fast_download_api_urls(&client, config, api_url, wikipedia_raw_url)?;
+
+    Ok(MirrorReport {
+        report_version: REPORT_VERSION,
+        kind: "source_aa_mirrors_report",
+        mode: mirrors.mode,
+        wikipedia_raw_url: mirrors.wikipedia_raw_url,
+        base_urls: mirrors.base_urls,
+        api_urls: mirrors.api_urls,
+    })
+}
+
+pub fn print_mirrors_text(report: &MirrorReport) {
+    println!("mode: {}", mirror_mode_name(report.mode));
+    if let Some(wikipedia_raw_url) = &report.wikipedia_raw_url {
+        println!("wikipedia_raw_url: {wikipedia_raw_url}");
+    }
+    for base_url in &report.base_urls {
+        println!("base_url: {base_url}");
+    }
+    for api_url in &report.api_urls {
+        println!("api_url: {api_url}");
+    }
+}
+
 fn maybe_report_for_existing_destination(
     selector: &DownloadSelector,
     options: &DownloadOptions,
@@ -262,10 +321,15 @@ fn download_missing_file(
 ) -> Result<DownloadReport> {
     let client = http_client()?;
     let secret_key = config.secret_key()?;
-    let api_urls = resolve_fast_download_api_urls(&client, config, options)?;
+    let api_urls = resolve_fast_download_api_urls(
+        &client,
+        config,
+        options.api_url.as_deref(),
+        options.wikipedia_raw_url.as_deref(),
+    )?;
     let resolution = request_fast_download_url(
         &client,
-        &api_urls,
+        &api_urls.api_urls,
         &resolved.md5,
         &secret_key,
         options.path_index,
@@ -525,31 +589,57 @@ fn flat_base_name(document: &NormalizedDocument) -> String {
 fn resolve_fast_download_api_urls(
     client: &Client,
     config: &ResolvedConfig,
-    options: &DownloadOptions,
-) -> Result<Vec<String>> {
-    if let Some(api_url) = options.api_url.as_deref() {
-        return Ok(vec![api_url.trim().to_string()]);
+    api_url_override: Option<&str>,
+    wikipedia_raw_url_override: Option<&str>,
+) -> Result<ResolvedMirrorSet> {
+    if let Some(api_url) = api_url_override {
+        let api_url = api_url.trim();
+        if api_url.is_empty() {
+            bail!("--api-url must not be empty");
+        }
+
+        return Ok(ResolvedMirrorSet {
+            mode: MirrorResolutionMode::ExplicitApiUrl,
+            wikipedia_raw_url: None,
+            base_urls: Vec::new(),
+            api_urls: vec![api_url.to_string()],
+        });
     }
 
     if let Some(api_url) = configured_api_override(config) {
-        return Ok(vec![api_url]);
+        return Ok(ResolvedMirrorSet {
+            mode: MirrorResolutionMode::ConfigApiUrl,
+            wikipedia_raw_url: None,
+            base_urls: Vec::new(),
+            api_urls: vec![api_url],
+        });
     }
 
-    let wikipedia_raw_url = options
-        .wikipedia_raw_url
-        .as_deref()
-        .unwrap_or(DEFAULT_WIKIPEDIA_RAW_URL);
-    let base_urls = anna_base_urls_from_wikipedia(client, wikipedia_raw_url)?;
+    let wikipedia_raw_url = wikipedia_raw_url_override
+        .unwrap_or(DEFAULT_WIKIPEDIA_RAW_URL)
+        .trim()
+        .to_string();
+    if wikipedia_raw_url.is_empty() {
+        bail!("--wikipedia-raw-url must not be empty");
+    }
 
-    Ok(base_urls
-        .into_iter()
+    let base_urls = anna_base_urls_from_wikipedia(client, &wikipedia_raw_url)?;
+    let api_urls = base_urls
+        .iter()
         .map(|base_url| {
             format!(
                 "{}/dyn/api/fast_download.json",
                 base_url.trim_end_matches('/')
             )
         })
-        .collect())
+        .collect();
+
+    Ok(ResolvedMirrorSet {
+        mode: MirrorResolutionMode::Wikipedia,
+        wikipedia_raw_url: Some(wikipedia_raw_url),
+        base_urls,
+        api_urls,
+    })
 }
 
 fn configured_api_override(config: &ResolvedConfig) -> Option<String> {
@@ -969,6 +1059,14 @@ fn report(
         },
         destination: destination.display().to_string(),
         outcome,
+    }
+}
+
+fn mirror_mode_name(mode: MirrorResolutionMode) -> &'static str {
+    match mode {
+        MirrorResolutionMode::ExplicitApiUrl => "explicit_api_url",
+        MirrorResolutionMode::ConfigApiUrl => "config_api_url",
+        MirrorResolutionMode::Wikipedia => "wikipedia",
     }
 }
 

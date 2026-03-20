@@ -89,6 +89,7 @@ Download from Anna's Archive:
 ```sh
 export ANNAS_ARCHIVE_SECRET_KEY=...
 
+arcana source aa mirrors
 arcana source aa download aa:aa-nof1-1
 arcana source aa download isbn:9789401771993
 arcana source aa download --output-dir ~/Downloads/arcana aa:aa-nof1-1
@@ -170,6 +171,7 @@ arcana index build|list|show|use|rm ...
 arcana doc ...
 arcana inspect doc ...
 arcana search ...
+arcana source aa mirrors
 arcana source aa download ...
 arcana status
 ```
@@ -182,6 +184,7 @@ arcana status
 - `arcana index show --latest` — inspect the newest index generation
 - `arcana doc ...` — short path for normalized document inspection
 - `arcana search --show-doc ...` — search and inline normalized document inspection
+- `arcana source aa mirrors` — show the currently resolved Anna mirrors / fast-download API URLs
 - `arcana source aa download ...` — download a document from Anna using document ids or exact selectors
 - `arcana status` — show the workspace current corpus and current index
 

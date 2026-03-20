@@ -771,3 +771,60 @@ fn source_aa_download_cli_supports_document_and_exact_lookup() {
     handle.join().unwrap();
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn source_aa_mirrors_reports_resolved_api_urls() {
+    use std::io::{Read, Write};
+    use std::thread;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 4096];
+        let read = stream.read(&mut buffer).unwrap();
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        assert!(request.starts_with("GET /wiki-raw HTTP/1.1\r\n"));
+
+        let body = "{{Infobox website\n| url = {{plainlist |\n* {{URL | https://annas-archive.gl/}}\n* {{URL | https://annas-archive.pk/}}\n* {{URL | https://annas-archive.gd/}}\n}}\n| commercial = No\n}}";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .unwrap();
+    });
+
+    let wikipedia_raw_url = format!("http://{address}/wiki-raw");
+    let mirrors_json = run_ok(&[
+        "source",
+        "aa",
+        "mirrors",
+        "--json",
+        "--wikipedia-raw-url",
+        &wikipedia_raw_url,
+    ]);
+    let mirrors_value: Value = serde_json::from_str(&mirrors_json).unwrap();
+    assert_eq!(mirrors_value["kind"], "source_aa_mirrors_report");
+    assert_eq!(mirrors_value["mode"], "wikipedia");
+    assert_eq!(mirrors_value["wikipedia_raw_url"], wikipedia_raw_url);
+    assert_eq!(mirrors_value["base_urls"][0], "https://annas-archive.gl");
+    assert_eq!(
+        mirrors_value["api_urls"][2],
+        "https://annas-archive.gd/dyn/api/fast_download.json"
+    );
+
+    handle.join().unwrap();
+
+    let override_out = run_ok(&[
+        "source",
+        "aa",
+        "mirrors",
+        "--api-url",
+        "https://example.invalid/dyn/api/fast_download.json",
+    ]);
+    assert!(override_out.contains("mode: explicit_api_url"));
+    assert!(override_out.contains("api_url: https://example.invalid/dyn/api/fast_download.json"));
+}
