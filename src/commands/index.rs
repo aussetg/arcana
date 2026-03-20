@@ -49,6 +49,15 @@ pub struct BuildArgs {
     )]
     pub workspace: Option<PathBuf>,
 
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+
+    #[arg(long, value_name = "N")]
+    pub writer_threads: Option<usize>,
+
+    #[arg(long, value_name = "MB", default_value_t = 1024)]
+    pub writer_memory_mb: usize,
+
     #[arg(long = "use")]
     pub use_after_build: bool,
 }
@@ -325,6 +334,16 @@ fn run_rm(args: RmArgs) -> Result<()> {
 fn run_build(args: BuildArgs) -> Result<()> {
     validate_index_args(&args.corpus, &args.engine, &args.kind)?;
 
+    if matches!(args.jobs, Some(0)) {
+        bail!("--jobs must be greater than zero when provided");
+    }
+    if matches!(args.writer_threads, Some(0)) {
+        bail!("--writer-threads must be greater than zero when provided");
+    }
+    if args.writer_memory_mb == 0 {
+        bail!("--writer-memory-mb must be greater than zero");
+    }
+
     let workspace = args
         .workspace
         .unwrap_or(crate::workspace::default_workspace_path()?);
@@ -387,9 +406,15 @@ fn run_build(args: BuildArgs) -> Result<()> {
 
     let snapshot_refs: Vec<&Path> = snapshot_paths.iter().map(PathBuf::as_path).collect();
     let indexed_documents = match (args.engine.as_str(), args.kind.as_str()) {
-        ("tantivy", "document_lexical") => {
-            crate::index::build_document_lexical_index(&index_dir, &snapshot_refs)?
-        }
+        ("tantivy", "document_lexical") => crate::index::build_document_lexical_index(
+            &index_dir,
+            &snapshot_refs,
+            crate::index::BuildDocumentLexicalIndexOptions {
+                jobs: args.jobs,
+                writer_threads: args.writer_threads,
+                writer_memory_bytes: args.writer_memory_mb * 1024 * 1024,
+            },
+        )?,
         _ => bail!(
             "unsupported index build combination: engine='{}' kind='{}'",
             args.engine,
@@ -832,6 +857,9 @@ mod tests {
             kind: "document_lexical".into(),
             generation: None,
             workspace: Some(workspace.clone()),
+            jobs: Some(1),
+            writer_threads: Some(1),
+            writer_memory_mb: 64,
             use_after_build: false,
         })
         .unwrap();
