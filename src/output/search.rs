@@ -12,7 +12,7 @@ pub struct SearchReport {
     pub result_count: usize,
     pub results: Vec<SearchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub inspected_corpus_generation_id: Option<String>,
+    pub inspected_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub documents: Option<Vec<NormalizedDocument>>,
 }
@@ -54,17 +54,17 @@ impl SearchReport {
             },
             result_count: results.len(),
             results,
-            inspected_corpus_generation_id: None,
+            inspected_source: None,
             documents: None,
         }
     }
 
     pub fn with_documents(
         mut self,
-        corpus_generation_id: impl Into<String>,
+        source: impl Into<String>,
         documents: Vec<NormalizedDocument>,
     ) -> Self {
-        self.inspected_corpus_generation_id = Some(corpus_generation_id.into());
+        self.inspected_source = Some(source.into());
         self.documents = Some(documents);
         self
     }

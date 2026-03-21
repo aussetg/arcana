@@ -9,7 +9,9 @@ const DEFAULT_FAST_DOWNLOAD_API_URL: &str = "https://annas-archive.gl/dyn/api/fa
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct FileConfig {
-    pub workspace_path: Option<String>,
+    pub state_path: Option<String>,
+    pub corpus_store_path: Option<String>,
+    pub index_store_path: Option<String>,
     pub download_dir: Option<String>,
     pub secret_key_env: Option<String>,
     pub fast_download_api_url: Option<String>,
@@ -34,13 +36,17 @@ pub fn save(path: &Path, config: &FileConfig) -> Result<()> {
 }
 
 pub fn starter() -> Result<FileConfig> {
-    let workspace_path = crate::config::config_dir()?.join("workspace");
+    let state_path = crate::config::state_dir()?;
+    let corpus_store_path = state_path.join("corpora");
+    let index_store_path = state_path.join("indexes");
     let download_dir = crate::config::path::xdg_user_dir("DOWNLOAD")?
         .or_else(|| crate::config::path::home_dir().map(|home| home.join("Downloads")))
         .unwrap_or_else(|| Path::new(".").to_path_buf());
 
     Ok(FileConfig {
-        workspace_path: Some(crate::config::compact_tilde_path(workspace_path)),
+        state_path: Some(crate::config::compact_tilde_path(state_path)),
+        corpus_store_path: Some(crate::config::compact_tilde_path(corpus_store_path)),
+        index_store_path: Some(crate::config::compact_tilde_path(index_store_path)),
         download_dir: Some(crate::config::compact_tilde_path(download_dir)),
         secret_key_env: Some(DEFAULT_SECRET_KEY_ENV.to_string()),
         fast_download_api_url: Some(DEFAULT_FAST_DOWNLOAD_API_URL.to_string()),

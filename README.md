@@ -2,29 +2,30 @@
 
 Arcana is a personal, local-first retrieval CLI for books and papers.
 
-It now follows a retrieval-first pipeline:
+Current shape:
 
-- ingest raw source data
-- write normalized corpus generations
-- build Tantivy index generations
-- activate corpus and index generations explicitly
-- search the active index
-- inspect normalized documents
+- one live corpus per source
+- one live Tantivy index per source
+- SQLite as the canonical backend for document-like corpora
+- no user-visible corpus/index generations
+- exact lookup by ISBN / DOI / MD5
+- source-specific capabilities like Anna download
 
-The project is intentionally rebuild-friendly and does not preserve old command shapes for compatibility's sake.
+This is intentionally a breaking, rebuild-friendly tool.
+It prefers a clean single-user model over compatibility or artifact-hoarding.
 
 ## Status
 
-The current implementation is centered on:
+The current implementation is centered on the Anna's Archive source:
 
-- Anna's Archive-derived shard ingest
-- normalized document snapshots
-- explicit corpus and index generations
-- Tantivy document-level lexical search
-- exact lookup by ISBN / DOI / MD5
-- corpus and index lifecycle commands (`list`, `show`, `use`, `rm`)
-- inline document inspection from search via `--show-doc`
-- local workspace artifacts under `~/.config/arcana/workspace` by default
+- `arcana source aa refresh --input ...`
+- SQLite corpus storage with compressed binary document payloads
+- live Tantivy lexical index at a fixed source path
+- `arcana search ...`
+- `arcana doc ...`
+- `arcana source aa download ...`
+- `arcana source aa mirrors`
+- `arcana status`
 
 ## Install
 
@@ -52,36 +53,27 @@ Initialize config:
 arcana config init
 ```
 
-Ingest a corpus generation:
+Refresh the live Anna source from AA shards:
 
 ```sh
-arcana ingest aa \
-  --input ~/Datasets/aa/elasticsearch \
-  --corpus library \
-  --use
+arcana source aa refresh \
+  --input ~/Datasets/aa/elasticsearch
 ```
 
-Build a Tantivy index generation from the current corpus:
+Inspect current state:
 
 ```sh
-arcana index build --use
-```
-
-Or target a specific corpus generation explicitly:
-
-```sh
-arcana index build --from <corpus-generation> --use
+arcana status
+arcana source aa show
 ```
 
 Search:
 
 ```sh
-arcana status
 arcana search "large language models"
 arcana search isbn:9780131103627
 arcana search --show-doc "large language models"
 arcana doc aa:aa-llm-1
-arcana inspect doc aa:aa-llm-1
 ```
 
 Download from Anna's Archive:
@@ -95,39 +87,23 @@ arcana source aa download isbn:9789401771993
 arcana source aa download --output-dir ~/Downloads/arcana aa:aa-nof1-1
 ```
 
-Inspect and manage generations:
+Rebuild only the live index from the current live SQLite corpus:
 
 ```sh
-arcana corpus list
-arcana corpus show --current
-arcana corpus show --latest
-arcana corpus use --latest
-arcana corpus rm <corpus-generation>
-
-arcana index list
-arcana index show --current
-arcana index show --latest
-arcana index use --latest
-arcana index rm <index-generation>
+arcana source aa reindex
 ```
 
-## Workspace layout
+## Storage model
 
-Illustrative default layout:
+Arcana no longer keeps user-visible corpus/index generations around.
 
-```text
-~/.config/arcana/workspace/
-  corpora/
-    library/
-      generations/
-      current -> generations/<corpus-generation>
-  indexes/
-    library/
-      tantivy/
-        document_lexical/
-          generations/
-          current -> generations/<index-generation>
-```
+For each source there is one live pair:
+
+- one live SQLite corpus store
+- one live Tantivy index
+
+Refreshes build into staging paths and then publish atomically into the live paths.
+Old live artifacts are replaced instead of accumulating forever.
 
 ## Configuration
 
@@ -140,7 +116,9 @@ Default config path:
 Typical config:
 
 ```yaml
-workspace_path: "~/.config/arcana/workspace"
+state_path: "~/.local/state/arcana"
+corpus_store_path: "~/.local/state/arcana/corpora"
+index_store_path: "~/.local/state/arcana/indexes"
 download_dir: "~/Downloads"
 secret_key_env: "ANNAS_ARCHIVE_SECRET_KEY"
 fast_download_api_url: "https://annas-archive.gl/dyn/api/fast_download.json"
@@ -148,7 +126,9 @@ fast_download_api_url: "https://annas-archive.gl/dyn/api/fast_download.json"
 
 Notes:
 
-- `secret_key_env` should point at your Anna fast-download key environment variable
+- `state_path` holds lightweight source state and locks
+- `corpus_store_path` holds heavy SQLite corpus stores
+- `index_store_path` holds heavy Tantivy indexes
 - `download_dir` is the default destination for `arcana source aa download`
 - `fast_download_api_url` is an override; when left at the legacy default, Arcana resolves current Anna mirrors from the Anna's Archive Wikipedia page and tries them in order
 
@@ -165,36 +145,30 @@ arcana config init --force
 
 ```text
 arcana config ...
-arcana ingest aa ...
-arcana corpus list|show|use|rm ...
-arcana index build|list|show|use|rm ...
 arcana doc ...
-arcana inspect doc ...
 arcana search ...
+arcana source aa refresh ...
+arcana source aa reindex
+arcana source aa show
 arcana source aa mirrors
 arcana source aa download ...
 arcana status
 ```
 
-## Current command highlights
-
-- `arcana ingest aa --use` — ingest and activate a corpus generation
-- `arcana corpus show --latest` — inspect the newest corpus generation
-- `arcana index build --use` — build from the workspace current corpus and activate the result
-- `arcana index show --latest` — inspect the newest index generation
-- `arcana doc ...` — short path for normalized document inspection
-- `arcana search --show-doc ...` — search and inline normalized document inspection
-- `arcana source aa mirrors` — show the currently resolved Anna mirrors / fast-download API URLs
-- `arcana source aa download ...` — download a document from Anna using document ids or exact selectors
-- `arcana status` — show the workspace current corpus and current index
-
 ## Benchmarking
 
-Use the in-process benchmark runner against the active workspace index:
+Use the in-process benchmark runner against the live AA index:
 
 ```sh
 cargo run --release --example search_bench -- \
-  --workspace ~/.config/arcana/workspace \
+  --queries bench/search_queries.json
+```
+
+Or point it at an explicit Tantivy index directory:
+
+```sh
+cargo run --release --example search_bench -- \
+  --index-path /path/to/tantivy/index \
   --queries bench/search_queries.json
 ```
 

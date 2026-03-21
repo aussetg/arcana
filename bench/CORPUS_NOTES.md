@@ -75,7 +75,7 @@ Once the subject cases are stable enough, use an LLM-as-a-judge workflow to comp
 Suggested judging prompt shape later:
 
 - given query
-- given top-k result metadata from baseline and candidate DBs
+- given top-k result metadata from baseline and candidate index variants
 - decide which ranking better matches the stated intent in `notes`
 - explain why
 

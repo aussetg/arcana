@@ -10,17 +10,20 @@ codegen-units = 1
 
 [dependencies]
 anyhow = "1"
+ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-ng-compat"] }
 md5 = "0.7"
 rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 simd-json = { version = "0.14", features = ["serde_impl"] }
 tantivy = "0.22"
 time = { version = "0.3", features = ["formatting", "macros"] }
+zstd = "0.13"
 
 [dev-dependencies]
 tiny_http = "0.12"

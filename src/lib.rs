@@ -7,6 +7,7 @@ pub mod index;
 pub mod model;
 pub mod output;
 pub mod query;
+pub mod store;
 pub mod workspace;
 
 mod fsutil;

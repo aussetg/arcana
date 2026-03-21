@@ -12,15 +12,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
 struct Args {
-    #[arg(long, value_name = "PATH")]
-    workspace: Option<PathBuf>,
-
     #[arg(
         long,
-        value_name = "GENERATION",
-        help = "Index generation id or path (defaults to workspace current index)"
+        value_name = "PATH",
+        help = "Tantivy index directory override (defaults to the live AA index from config)"
     )]
-    index: Option<String>,
+    index_path: Option<PathBuf>,
 
     #[arg(long, value_name = "PATH")]
     queries: PathBuf,
@@ -88,14 +85,6 @@ struct BenchReport {
 struct BenchTargetReport {
     mode: &'static str,
     label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    corpus: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    engine: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,10 +141,6 @@ struct LatencyStats {
 struct SearchTarget {
     index_dir: PathBuf,
     label: String,
-    generation_id: Option<String>,
-    corpus: Option<String>,
-    engine: Option<String>,
-    kind: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -186,7 +171,7 @@ fn main() -> Result<()> {
         bail!("unsupported query corpus version: {}", corpus.version);
     }
 
-    let target = open_target(args.workspace, args.index.as_deref())?;
+    let target = open_target(args.index_path.clone())?;
 
     let mut case_reports = Vec::with_capacity(corpus.cases.len());
     let mut all_latencies = Vec::new();
@@ -278,10 +263,6 @@ fn main() -> Result<()> {
         target: BenchTargetReport {
             mode: "tantivy_workspace",
             label: target.label.clone(),
-            generation_id: target.generation_id.clone(),
-            corpus: target.corpus.clone(),
-            engine: target.engine.clone(),
-            kind: target.kind.clone(),
         },
         query_path: args.queries.display().to_string(),
         repeats: args.repeats,
@@ -318,47 +299,25 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_target(workspace: Option<PathBuf>, index: Option<&str>) -> Result<SearchTarget> {
-    let workspace = workspace.unwrap_or(arcana::workspace::default_workspace_path()?);
-    let generation_dir = if let Some(index) = index {
-        arcana::workspace::resolve_index_generation(&workspace, index)?
+fn open_target(index_path: Option<PathBuf>) -> Result<SearchTarget> {
+    let index_dir = if let Some(index_path) = index_path {
+        index_path
     } else {
-        arcana::workspace::resolve_workspace_current_index_dir(&workspace)?
+        let config = arcana::config::resolve()?;
+        arcana::workspace::source_live_index_dir(
+            &config.index_store_path(),
+            "aa",
+            "tantivy",
+            "document_lexical",
+        )
     };
-
-    let index_dir = generation_dir.join("index");
     if !index_dir.exists() {
         bail!("index directory does not exist: {}", index_dir.display());
     }
 
-    let located = arcana::workspace::locate_index_generation_dir(&workspace, &generation_dir);
-    let label = if let Some(located) = located.as_ref() {
-        format!(
-            "workspace={} index={} corpus={} engine={} kind={}",
-            compact_tilde_path(&workspace),
-            located.generation_id,
-            located.corpus,
-            located.engine,
-            located.kind,
-        )
-    } else {
-        format!(
-            "workspace={} index={}",
-            compact_tilde_path(&workspace),
-            compact_tilde_path(&generation_dir),
-        )
-    };
+    let label = format!("index={}", compact_tilde_path(&index_dir));
 
-    Ok(SearchTarget {
-        index_dir,
-        label,
-        generation_id: located
-            .as_ref()
-            .map(|located| located.generation_id.clone()),
-        corpus: located.as_ref().map(|located| located.corpus.clone()),
-        engine: located.as_ref().map(|located| located.engine.clone()),
-        kind: located.as_ref().map(|located| located.kind.clone()),
-    })
+    Ok(SearchTarget { index_dir, label })
 }
 
 fn execute_case(

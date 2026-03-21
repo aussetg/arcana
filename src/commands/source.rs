@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Args)]
@@ -22,8 +22,57 @@ struct AaArgs {
 
 #[derive(Debug, Subcommand)]
 enum AaCommand {
+    Refresh(AaRefreshArgs),
+    Reindex(AaReindexArgs),
+    Show(AaShowArgs),
     Download(AaDownloadArgs),
     Mirrors(AaMirrorsArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AaRefreshArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Input shard directory or a single .json.gz shard"
+    )]
+    input: PathBuf,
+
+    #[arg(long)]
+    max_shards: Option<usize>,
+
+    #[arg(long)]
+    max_records: Option<usize>,
+
+    #[arg(long, value_name = "N")]
+    jobs: Option<usize>,
+
+    #[arg(long, value_name = "N")]
+    writer_threads: Option<usize>,
+
+    #[arg(long, default_value_t = 1024)]
+    writer_memory_mb: usize,
+
+    #[arg(long, help = "Emit machine-readable JSON output")]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AaReindexArgs {
+    #[arg(long, value_name = "N")]
+    writer_threads: Option<usize>,
+
+    #[arg(long, default_value_t = 1024)]
+    writer_memory_mb: usize,
+
+    #[arg(long, help = "Emit machine-readable JSON output")]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AaShowArgs {
+    #[arg(long, help = "Emit machine-readable JSON output")]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -45,22 +94,6 @@ pub struct AaDownloadArgs {
 
     #[arg(long, help = "Download the document matching this DOI")]
     doi: Option<String>,
-
-    #[arg(long, value_name = "GENERATION", help = "Index generation id or path")]
-    index: Option<String>,
-
-    #[arg(long, value_name = "GENERATION", help = "Corpus generation id or path")]
-    corpus_generation: Option<String>,
-
-    #[arg(long, help = "Resolve from the active generation for CORPUS")]
-    corpus: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Arcana workspace root (defaults to ~/.config/arcana/workspace)"
-    )]
-    workspace: Option<PathBuf>,
 
     #[arg(
         long,
@@ -118,16 +151,77 @@ pub struct AaMirrorsArgs {
 }
 
 pub fn run(args: SourceArgs) -> Result<()> {
-    run_inner(args)
-}
-
-fn run_inner(args: SourceArgs) -> Result<()> {
     match args.command {
         SourceCommand::Aa(args) => match args.command {
+            AaCommand::Refresh(args) => run_aa_refresh(args),
+            AaCommand::Reindex(args) => run_aa_reindex(args),
+            AaCommand::Show(args) => run_aa_show(args),
             AaCommand::Download(args) => run_aa_download(args),
             AaCommand::Mirrors(args) => run_aa_mirrors(args),
         },
     }
+}
+
+fn run_aa_refresh(args: AaRefreshArgs) -> Result<()> {
+    let json = args.json;
+    crate::output::error::run_json("source aa refresh", json, || {
+        let config = crate::config::resolve()?;
+        let report = crate::source::aa::execute_refresh(
+            &config,
+            &crate::source::aa::RefreshOptions {
+                input: args.input.clone(),
+                max_shards: args.max_shards,
+                max_records: args.max_records,
+                jobs: args.jobs,
+                writer_threads: args.writer_threads,
+                writer_memory_mb: args.writer_memory_mb,
+            },
+        )?;
+
+        if json {
+            crate::output::report::print_json(&report)
+        } else {
+            crate::source::aa::print_refresh_text(&report);
+            Ok(())
+        }
+    })
+}
+
+fn run_aa_reindex(args: AaReindexArgs) -> Result<()> {
+    let json = args.json;
+    crate::output::error::run_json("source aa reindex", json, || {
+        let config = crate::config::resolve()?;
+        let report = crate::source::aa::execute_reindex(
+            &config,
+            &crate::source::aa::ReindexOptions {
+                writer_threads: args.writer_threads,
+                writer_memory_mb: args.writer_memory_mb,
+            },
+        )?;
+
+        if json {
+            crate::output::report::print_json(&report)
+        } else {
+            crate::source::aa::print_refresh_text(&report);
+            Ok(())
+        }
+    })
+}
+
+fn run_aa_show(args: AaShowArgs) -> Result<()> {
+    let json = args.json;
+    crate::output::error::run_json("source aa show", json, || {
+        let config = crate::config::resolve()?;
+        let report = crate::source::aa::show_live_state(&config)?
+            .context("source aa is not initialized; run `arcana source aa refresh ...` first")?;
+
+        if json {
+            crate::output::report::print_json(&report)
+        } else {
+            crate::source::aa::print_show_text(&report);
+            Ok(())
+        }
+    })
 }
 
 fn run_aa_download(args: AaDownloadArgs) -> Result<()> {
@@ -135,17 +229,10 @@ fn run_aa_download(args: AaDownloadArgs) -> Result<()> {
     crate::output::error::run_json("source aa download", json, || {
         let selector = resolve_selector(&args)?;
         let config = crate::config::resolve()?;
-        let workspace = args.workspace.clone().unwrap_or(config.workspace_path());
         let output_dir = args.output_dir.clone().unwrap_or(config.download_dir());
         let report = crate::source::aa::execute_download(
-            &workspace,
             &config,
             &selector,
-            &crate::source::aa::LookupOptions {
-                index_generation: args.index.clone(),
-                corpus_generation: args.corpus_generation.clone(),
-                corpus: args.corpus.clone(),
-            },
             &crate::source::aa::DownloadOptions {
                 output_dir,
                 output_name: args.output_name.clone(),

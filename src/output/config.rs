@@ -8,7 +8,13 @@ pub fn print_text(config: &ResolvedConfig) -> Result<()> {
     println!("config_file: {}", config.config_file.display());
     println!("config_exists: {}", config.config_exists);
 
-    print_resolved("workspace_path", &config.workspace_path, |path| {
+    print_resolved("state_path", &config.state_path, |path| {
+        path.display().to_string()
+    });
+    print_resolved("corpus_store_path", &config.corpus_store_path, |path| {
+        path.display().to_string()
+    });
+    print_resolved("index_store_path", &config.index_store_path, |path| {
         path.display().to_string()
     });
     print_resolved("download_dir", &config.download_dir, |path| {
@@ -32,7 +38,9 @@ pub fn print_json(config: &ResolvedConfig) -> Result<()> {
         "config_file": config.config_file.display().to_string(),
         "config_exists": config.config_exists,
         "values": {
-            "workspace_path": value_with_source(&config.workspace_path, |path| path.display().to_string()),
+            "state_path": value_with_source(&config.state_path, |path| path.display().to_string()),
+            "corpus_store_path": value_with_source(&config.corpus_store_path, |path| path.display().to_string()),
+            "index_store_path": value_with_source(&config.index_store_path, |path| path.display().to_string()),
             "download_dir": value_with_source(&config.download_dir, |path| path.display().to_string()),
             "secret_key_env": value_with_source(&config.secret_key_env, Clone::clone),
             "secret_key_set": config.secret_key_is_set(),

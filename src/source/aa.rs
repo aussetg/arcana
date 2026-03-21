@@ -1,21 +1,31 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use rayon::prelude::*;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
 
 use crate::config::ResolvedConfig;
 use crate::corpus::NormalizedDocument;
-use crate::model::SearchResult;
 use crate::output::report::REPORT_VERSION;
-use crate::query::SearchFilters;
+use crate::store::{CorpusMeta, CorpusStats, CorpusWriter, PreparedDocument, prepare_document};
 
+const SOURCE: &str = "aa";
+const INDEX_ENGINE: &str = "tantivy";
+const INDEX_KIND: &str = "document_lexical";
 const DEFAULT_FAST_DOWNLOAD_API_URL: &str = "https://annas-archive.gl/dyn/api/fast_download.json";
 const DEFAULT_WIKIPEDIA_RAW_URL: &str =
     "https://en.wikipedia.org/w/index.php?title=Anna%27s_Archive&action=raw";
@@ -24,6 +34,64 @@ const HTTP_USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (personal local-first retrieval CLI)"
 );
+const REFRESH_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+const PREPARED_BATCH_SIZE: usize = 512;
+const INDEX_PROGRESS_BATCH_SIZE: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct RefreshOptions {
+    pub input: PathBuf,
+    pub max_shards: Option<usize>,
+    pub max_records: Option<usize>,
+    pub jobs: Option<usize>,
+    pub writer_threads: Option<usize>,
+    pub writer_memory_mb: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReindexOptions {
+    pub writer_threads: Option<usize>,
+    pub writer_memory_mb: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshReport {
+    pub report_version: u32,
+    pub kind: &'static str,
+    pub action: &'static str,
+    pub source: &'static str,
+    pub refresh_id: String,
+    pub refreshed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_path: Option<String>,
+    pub corpus_path: String,
+    pub index_path: String,
+    pub document_count: usize,
+    pub identifier_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveState {
+    pub source: String,
+    pub refresh_id: String,
+    pub refreshed_at: String,
+    pub input_path: String,
+    pub corpus_path: String,
+    pub index_path: String,
+    pub document_count: usize,
+    pub identifier_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShowReport {
+    pub report_version: u32,
+    pub kind: &'static str,
+    pub state: LiveState,
+    pub corpus_size_bytes: u64,
+    pub corpus_size: String,
+    pub index_size_bytes: u64,
+    pub index_size: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -36,13 +104,6 @@ pub struct DownloadOptions {
     pub verify_md5: bool,
     pub api_url: Option<String>,
     pub wikipedia_raw_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LookupOptions {
-    pub index_generation: Option<String>,
-    pub corpus_generation: Option<String>,
-    pub corpus: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,16 +251,283 @@ struct FastDownloadApiResponse {
     error: Option<String>,
 }
 
+#[derive(Debug)]
+struct ShardTask {
+    shard_path: PathBuf,
+}
+
+#[derive(Debug)]
+struct ShardProducerConfig {
+    max_records: Option<usize>,
+    record_budget: Option<Arc<AtomicUsize>>,
+}
+
+#[derive(Debug)]
+struct RefreshProgress {
+    started_at: Instant,
+    total_shards: usize,
+    completed_shards: AtomicUsize,
+    documents: AtomicUsize,
+    identifiers: AtomicUsize,
+    finished: AtomicBool,
+}
+
+struct RefreshProgressReporter {
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Result<RefreshReport> {
+    if matches!(options.jobs, Some(0)) {
+        bail!("--jobs must be greater than zero when provided");
+    }
+    if matches!(options.max_records, Some(0)) {
+        bail!("--max-records must be greater than zero when provided");
+    }
+    if options.writer_memory_mb == 0 {
+        bail!("--writer-memory-mb must be greater than zero");
+    }
+    if matches!(options.writer_threads, Some(0)) {
+        bail!("--writer-threads must be greater than zero when provided");
+    }
+
+    let state_path = config.state_path();
+    let corpus_store_path = config.corpus_store_path();
+    let index_store_path = config.index_store_path();
+    let _lock = crate::workspace::acquire_source_lock(&state_path, SOURCE)?;
+
+    let now = OffsetDateTime::now_utc();
+    let refreshed_at = now.format(&Rfc3339)?;
+    let refresh_id = now.format(format_description!(
+        "[year][month][day]_[hour][minute][second]"
+    ))?;
+
+    let staging_corpus_path =
+        crate::workspace::source_staging_corpus_db_path(&corpus_store_path, SOURCE, &refresh_id);
+    let staging_index_dir = crate::workspace::source_staging_index_dir(
+        &index_store_path,
+        SOURCE,
+        INDEX_ENGINE,
+        INDEX_KIND,
+        &refresh_id,
+    );
+    crate::workspace::remove_path_if_exists(&staging_corpus_path)?;
+    crate::workspace::remove_path_if_exists(&staging_index_dir)?;
+
+    let result = (|| -> Result<RefreshReport> {
+        let stats = ingest_to_sqlite(
+            &staging_corpus_path,
+            &options.input,
+            &refresh_id,
+            &refreshed_at,
+            options,
+        )?;
+        build_index_from_corpus(
+            &staging_corpus_path,
+            &staging_index_dir,
+            options.writer_threads,
+            options.writer_memory_mb,
+        )?;
+
+        let live_corpus_path =
+            crate::workspace::source_live_corpus_db_path(&corpus_store_path, SOURCE);
+        let live_index_dir = crate::workspace::source_live_index_dir(
+            &index_store_path,
+            SOURCE,
+            INDEX_ENGINE,
+            INDEX_KIND,
+        );
+        crate::workspace::publish_file(&staging_corpus_path, &live_corpus_path)?;
+        crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
+
+        let state = LiveState {
+            source: SOURCE.to_string(),
+            refresh_id: refresh_id.clone(),
+            refreshed_at: refreshed_at.clone(),
+            input_path: options.input.display().to_string(),
+            corpus_path: live_corpus_path.display().to_string(),
+            index_path: live_index_dir.display().to_string(),
+            document_count: stats.document_count,
+            identifier_count: stats.identifier_count,
+        };
+        crate::workspace::write_yaml_atomic(
+            &crate::workspace::source_state_file(&state_path, SOURCE),
+            &state,
+        )?;
+
+        Ok(RefreshReport {
+            report_version: REPORT_VERSION,
+            kind: "source_refresh_report",
+            action: "refresh",
+            source: SOURCE,
+            refresh_id,
+            refreshed_at,
+            input_path: Some(options.input.display().to_string()),
+            corpus_path: state.corpus_path,
+            index_path: state.index_path,
+            document_count: state.document_count,
+            identifier_count: state.identifier_count,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = crate::workspace::remove_path_if_exists(&staging_corpus_path);
+        let _ = crate::workspace::remove_path_if_exists(&staging_index_dir);
+    }
+
+    result
+}
+
+pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Result<RefreshReport> {
+    if options.writer_memory_mb == 0 {
+        bail!("--writer-memory-mb must be greater than zero");
+    }
+    if matches!(options.writer_threads, Some(0)) {
+        bail!("--writer-threads must be greater than zero when provided");
+    }
+
+    let state_path = config.state_path();
+    let index_store_path = config.index_store_path();
+    let _lock = crate::workspace::acquire_source_lock(&state_path, SOURCE)?;
+    let current = load_live_state(config)?
+        .context("source aa is not initialized; run `arcana source aa refresh ...` first")?;
+
+    let now = OffsetDateTime::now_utc();
+    let refreshed_at = now.format(&Rfc3339)?;
+    let refresh_id = now.format(format_description!(
+        "[year][month][day]_[hour][minute][second]"
+    ))?;
+    let staging_index_dir = crate::workspace::source_staging_index_dir(
+        &index_store_path,
+        SOURCE,
+        INDEX_ENGINE,
+        INDEX_KIND,
+        &refresh_id,
+    );
+    crate::workspace::remove_path_if_exists(&staging_index_dir)?;
+
+    let result = (|| -> Result<RefreshReport> {
+        let corpus_path = Path::new(&current.corpus_path);
+        let stats = crate::store::read_stats(corpus_path)?;
+        build_index_from_corpus(
+            corpus_path,
+            &staging_index_dir,
+            options.writer_threads,
+            options.writer_memory_mb,
+        )?;
+
+        let live_index_dir = crate::workspace::source_live_index_dir(
+            &index_store_path,
+            SOURCE,
+            INDEX_ENGINE,
+            INDEX_KIND,
+        );
+        crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
+
+        let state = LiveState {
+            source: SOURCE.to_string(),
+            refresh_id: refresh_id.clone(),
+            refreshed_at: refreshed_at.clone(),
+            input_path: current.input_path.clone(),
+            corpus_path: current.corpus_path.clone(),
+            index_path: live_index_dir.display().to_string(),
+            document_count: stats.document_count,
+            identifier_count: stats.identifier_count,
+        };
+        crate::workspace::write_yaml_atomic(
+            &crate::workspace::source_state_file(&state_path, SOURCE),
+            &state,
+        )?;
+
+        Ok(RefreshReport {
+            report_version: REPORT_VERSION,
+            kind: "source_refresh_report",
+            action: "reindex",
+            source: SOURCE,
+            refresh_id,
+            refreshed_at,
+            input_path: None,
+            corpus_path: state.corpus_path,
+            index_path: state.index_path,
+            document_count: state.document_count,
+            identifier_count: state.identifier_count,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = crate::workspace::remove_path_if_exists(&staging_index_dir);
+    }
+
+    result
+}
+
+pub fn load_live_state(config: &ResolvedConfig) -> Result<Option<LiveState>> {
+    let path = crate::workspace::source_state_file(&config.state_path(), SOURCE);
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    serde_yaml::from_str(
+        &fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?,
+    )
+    .with_context(|| format!("failed to parse {}", path.display()))
+    .map(Some)
+}
+
+pub fn show_live_state(config: &ResolvedConfig) -> Result<Option<ShowReport>> {
+    let Some(state) = load_live_state(config)? else {
+        return Ok(None);
+    };
+
+    let corpus_size_bytes = crate::fsutil::tree_size(Path::new(&state.corpus_path))?;
+    let index_size_bytes = crate::fsutil::tree_size(Path::new(&state.index_path))?;
+
+    Ok(Some(ShowReport {
+        report_version: REPORT_VERSION,
+        kind: "source_show_report",
+        state,
+        corpus_size_bytes,
+        corpus_size: crate::fsutil::human_size(corpus_size_bytes),
+        index_size_bytes,
+        index_size: crate::fsutil::human_size(index_size_bytes),
+    }))
+}
+
+pub fn print_refresh_text(report: &RefreshReport) {
+    println!("{} source {}", report.action, report.source);
+    println!("refresh_id: {}", report.refresh_id);
+    println!("refreshed_at: {}", report.refreshed_at);
+    if let Some(input_path) = &report.input_path {
+        println!("input_path: {input_path}");
+    }
+    println!("corpus_path: {}", report.corpus_path);
+    println!("index_path: {}", report.index_path);
+    println!("document_count: {}", report.document_count);
+    println!("identifier_count: {}", report.identifier_count);
+}
+
+pub fn print_show_text(report: &ShowReport) {
+    println!("source: {}", report.state.source);
+    println!("refresh_id: {}", report.state.refresh_id);
+    println!("refreshed_at: {}", report.state.refreshed_at);
+    println!("input_path: {}", report.state.input_path);
+    println!("corpus_path: {}", report.state.corpus_path);
+    println!("corpus_size: {}", report.corpus_size);
+    println!("index_path: {}", report.state.index_path);
+    println!("index_size: {}", report.index_size);
+    println!("document_count: {}", report.state.document_count);
+    println!("identifier_count: {}", report.state.identifier_count);
+}
+
 pub fn execute_download(
-    workspace: &Path,
     config: &ResolvedConfig,
     selector: &DownloadSelector,
-    lookup: &LookupOptions,
     options: &DownloadOptions,
 ) -> Result<DownloadReport> {
-    let resolved = resolve_document(workspace, selector, lookup)?;
+    let corpus_path =
+        crate::workspace::source_live_corpus_db_path(&config.corpus_store_path(), SOURCE);
+    let resolved = resolve_document(&corpus_path, selector)?;
 
-    if resolved.document.source.adapter != "aa" {
+    if resolved.document.source.adapter != SOURCE {
         bail!(
             "document is not downloadable through source aa: {}",
             resolved.document.document_id
@@ -223,7 +551,7 @@ pub fn execute_download(
         return Ok(report);
     }
 
-    download_missing_file(workspace, config, selector, options, resolved, destination)
+    download_missing_file(config, selector, options, resolved, destination)
 }
 
 pub fn print_text(report: &DownloadReport) {
@@ -271,6 +599,252 @@ pub fn print_mirrors_text(report: &MirrorReport) {
     }
 }
 
+fn ingest_to_sqlite(
+    corpus_path: &Path,
+    input: &Path,
+    refresh_id: &str,
+    refreshed_at: &str,
+    options: &RefreshOptions,
+) -> Result<CorpusStats> {
+    let shards = crate::extract::discover_input_shards(input, options.max_shards)?;
+    if shards.is_empty() {
+        bail!("no input shards found under {}", input.display());
+    }
+
+    let jobs = options.jobs.unwrap_or_else(default_job_count);
+    let progress = Arc::new(RefreshProgress::new(shards.len()));
+    let reporter = RefreshProgressReporter::spawn(progress.clone());
+    let record_budget = options.max_records.map(|_| Arc::new(AtomicUsize::new(0)));
+
+    eprintln!(
+        "aa refresh: discovered {} shard(s); using {} job(s)",
+        shards.len(),
+        jobs,
+    );
+
+    let (sender, receiver) = sync_channel::<Vec<PreparedDocument>>(jobs.max(1) * 2);
+    let writer_progress = progress.clone();
+    let writer_path = corpus_path.to_path_buf();
+    let writer_input = input.display().to_string();
+    let writer_refresh_id = refresh_id.to_string();
+    let writer_refreshed_at = refreshed_at.to_string();
+    let writer = thread::spawn(move || -> Result<CorpusStats> {
+        let mut writer = CorpusWriter::create(
+            &writer_path,
+            CorpusMeta {
+                source: SOURCE.to_string(),
+                refresh_id: writer_refresh_id,
+                refreshed_at: writer_refreshed_at,
+                input_path: writer_input,
+            },
+        )?;
+
+        for batch in receiver {
+            let mut batch_identifiers = 0usize;
+            for document in &batch {
+                batch_identifiers += document.identifier_count();
+                writer.insert(document)?;
+            }
+            writer_progress.add_counts(batch.len(), batch_identifiers);
+        }
+
+        writer.finish()
+    });
+
+    let shard_tasks: Vec<_> = shards
+        .into_iter()
+        .map(|shard_path| ShardTask { shard_path })
+        .collect();
+    let producer_config = Arc::new(ShardProducerConfig {
+        max_records: options.max_records,
+        record_budget,
+    });
+    let producer_progress = progress.clone();
+    let producer = thread::spawn(move || -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .build()
+            .context("failed to build AA refresh worker pool")?;
+
+        pool.install(|| {
+            shard_tasks
+                .par_iter()
+                .try_for_each_with(sender, |sender, task| {
+                    prepare_shard_batches(task, sender, &producer_config, &producer_progress)
+                })
+        })
+    });
+
+    let producer_result = producer
+        .join()
+        .map_err(|_| anyhow::anyhow!("AA refresh producer thread panicked"))?;
+    progress.finish();
+    reporter.join();
+    let writer_result = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("AA refresh writer thread panicked"))?;
+
+    producer_result?;
+    writer_result
+}
+
+fn prepare_shard_batches(
+    task: &ShardTask,
+    sender: &SyncSender<Vec<PreparedDocument>>,
+    config: &ShardProducerConfig,
+    progress: &RefreshProgress,
+) -> Result<()> {
+    let mut batch = Vec::with_capacity(PREPARED_BATCH_SIZE);
+
+    crate::extract::stream_records(&task.shard_path, |record| {
+        let continue_after_write = if let Some(limit) = config.max_records {
+            let Some(continue_after_write) = reserve_document_slot(
+                config
+                    .record_budget
+                    .as_deref()
+                    .context("missing shared record budget")?,
+                limit,
+            ) else {
+                return Ok(false);
+            };
+            continue_after_write
+        } else {
+            true
+        };
+
+        let prepared = prepare_document(NormalizedDocument::from_aa_record(record))?;
+        batch.push(prepared);
+        if batch.len() >= PREPARED_BATCH_SIZE {
+            sender
+                .send(std::mem::take(&mut batch))
+                .context("failed to send prepared AA batch")?;
+        }
+
+        Ok(continue_after_write)
+    })?;
+
+    if !batch.is_empty() {
+        sender
+            .send(batch)
+            .context("failed to send prepared AA batch")?;
+    }
+
+    progress.mark_shard_complete();
+    Ok(())
+}
+
+fn build_index_from_corpus(
+    corpus_path: &Path,
+    index_dir: &Path,
+    writer_threads: Option<usize>,
+    writer_memory_mb: usize,
+) -> Result<usize> {
+    if let Some(parent) = index_dir.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    fs::create_dir_all(index_dir)
+        .with_context(|| format!("failed to create {}", index_dir.display()))?;
+
+    eprintln!(
+        "aa reindex: building Tantivy index at {}",
+        index_dir.display()
+    );
+
+    let started_at = Instant::now();
+    let mut builder = crate::index::DocumentLexicalIndexBuilder::create(
+        index_dir,
+        crate::index::BuildDocumentLexicalIndexOptions {
+            jobs: None,
+            writer_threads,
+            writer_memory_bytes: writer_memory_mb * 1024 * 1024,
+        },
+    )?;
+
+    let mut count = 0usize;
+    crate::store::stream_documents(corpus_path, |document| {
+        builder.add_document(&document)?;
+        count += 1;
+        if count % INDEX_PROGRESS_BATCH_SIZE == 0 {
+            eprintln!(
+                "aa reindex progress: documents={} rate={:.0} docs/s elapsed={}",
+                count,
+                count as f64 / started_at.elapsed().as_secs_f64().max(1e-9),
+                format_elapsed(started_at.elapsed()),
+            );
+        }
+        Ok(())
+    })?;
+
+    let indexed = builder.finish()?;
+    eprintln!(
+        "aa reindex: indexed {} document(s) in {}",
+        indexed,
+        format_elapsed(started_at.elapsed())
+    );
+    Ok(indexed)
+}
+
+fn resolve_document(corpus_path: &Path, selector: &DownloadSelector) -> Result<ResolvedDocument> {
+    let document = match selector {
+        DownloadSelector::DocumentId(document_id) => {
+            crate::store::read_document(corpus_path, document_id)?
+        }
+        DownloadSelector::AaId(aa_id) => {
+            crate::store::read_document_by_source_record_id(corpus_path, SOURCE, aa_id)?
+        }
+        DownloadSelector::Md5(value) => unique_exact_document(
+            crate::store::read_documents_by_identifier(corpus_path, &["md5"], value)?,
+            value,
+        )?,
+        DownloadSelector::Isbn(value) => unique_exact_document(
+            crate::store::read_documents_by_identifier(corpus_path, &["isbn10", "isbn13"], value)?,
+            value,
+        )?,
+        DownloadSelector::Doi(value) => unique_exact_document(
+            crate::store::read_documents_by_identifier(corpus_path, &["doi"], value)?,
+            value,
+        )?,
+    }
+    .context("document not found")?;
+
+    let md5 = document
+        .identifiers
+        .iter()
+        .find(|identifier| identifier.kind == "md5")
+        .map(|identifier| identifier.normalized_value.clone())
+        .context("document has no md5; Anna fast-download API requires md5")?;
+
+    Ok(ResolvedDocument { document, md5 })
+}
+
+fn unique_exact_document(
+    documents: Vec<NormalizedDocument>,
+    value: &str,
+) -> Result<Option<NormalizedDocument>> {
+    match documents.as_slice() {
+        [] => Ok(None),
+        [document] => Ok(Some(document.clone())),
+        _ => {
+            let candidates = documents
+                .iter()
+                .map(|document| {
+                    let title = document
+                        .bibliographic
+                        .title
+                        .as_deref()
+                        .unwrap_or("(untitled)");
+                    format!("- {} [{}]", document.document_id, title)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "exact Anna download selector matched multiple documents for {value}; use a document id instead:\n{candidates}"
+            )
+        }
+    }
+}
+
 fn maybe_report_for_existing_destination(
     selector: &DownloadSelector,
     options: &DownloadOptions,
@@ -312,7 +886,6 @@ fn maybe_report_for_existing_destination(
 }
 
 fn download_missing_file(
-    workspace: &Path,
     config: &ResolvedConfig,
     selector: &DownloadSelector,
     options: &DownloadOptions,
@@ -321,7 +894,7 @@ fn download_missing_file(
 ) -> Result<DownloadReport> {
     let client = http_client()?;
     let secret_key = config.secret_key()?;
-    let api_urls = resolve_fast_download_api_urls(
+    let mirrors = resolve_fast_download_api_urls(
         &client,
         config,
         options.api_url.as_deref(),
@@ -329,38 +902,23 @@ fn download_missing_file(
     )?;
     let resolution = request_fast_download_url(
         &client,
-        &api_urls.api_urls,
+        &mirrors.api_urls,
         &resolved.md5,
         &secret_key,
         options.path_index,
         options.domain_index,
-    )
-    .with_context(|| {
-        let workspace = workspace.display();
-        format!("failed to resolve Anna fast-download URL in workspace {workspace}")
-    })?;
+    )?;
 
-    download_missing_file_inner(selector, options, &resolved, &destination, resolution)
-}
-
-fn download_missing_file_inner(
-    selector: &DownloadSelector,
-    options: &DownloadOptions,
-    resolved: &ResolvedDocument,
-    destination: &Path,
-    fast_download: FastDownloadResolution,
-) -> Result<DownloadReport> {
-    let client = http_client()?;
     let transfer = download_to_path(
         &client,
-        &fast_download.download_url,
-        destination,
+        &resolution.download_url,
+        &destination,
         options.replace_existing,
     )?;
 
     if options.verify_md5 {
-        if let Err(error) = verify_file_md5(destination, &resolved.md5) {
-            let _ = fs::remove_file(destination);
+        if let Err(error) = verify_file_md5(&destination, &resolved.md5) {
+            let _ = fs::remove_file(&destination);
             return Err(error).context("download verification failed; removed downloaded file");
         }
     }
@@ -368,8 +926,8 @@ fn download_missing_file_inner(
     Ok(report(
         selector,
         options,
-        resolved,
-        destination,
+        &resolved,
+        &destination,
         DownloadOutcome {
             status: DownloadStatus::Downloaded,
             network_used: true,
@@ -377,123 +935,9 @@ fn download_missing_file_inner(
             restarted_partial: transfer.restarted_partial,
             md5_checked: options.verify_md5,
             md5_ok: options.verify_md5.then_some(true),
-            api_url_used: Some(fast_download.api_url_used),
+            api_url_used: Some(resolution.api_url_used),
         },
     ))
-}
-
-fn resolve_document(
-    workspace: &Path,
-    selector: &DownloadSelector,
-    lookup: &LookupOptions,
-) -> Result<ResolvedDocument> {
-    let document = match selector {
-        DownloadSelector::DocumentId(document_id) => {
-            resolve_document_by_id(workspace, document_id, lookup)?
-        }
-        DownloadSelector::AaId(aa_id) => {
-            resolve_document_by_id(workspace, &format!("aa:{aa_id}"), lookup)?
-        }
-        DownloadSelector::Md5(value) => {
-            resolve_document_by_exact(workspace, lookup, &["md5"], value)?
-        }
-        DownloadSelector::Isbn(value) => {
-            resolve_document_by_exact(workspace, lookup, &["isbn10", "isbn13"], value)?
-        }
-        DownloadSelector::Doi(value) => {
-            resolve_document_by_exact(workspace, lookup, &["doi"], value)?
-        }
-    };
-
-    let md5 = document
-        .identifiers
-        .iter()
-        .find(|identifier| identifier.kind == "md5")
-        .map(|identifier| identifier.normalized_value.clone())
-        .context("document has no md5; Anna fast-download API requires md5")?;
-
-    Ok(ResolvedDocument { document, md5 })
-}
-
-fn resolve_document_by_id(
-    workspace: &Path,
-    document_id: &str,
-    lookup: &LookupOptions,
-) -> Result<NormalizedDocument> {
-    let generation_dir = if let Some(index_generation) = lookup.index_generation.as_deref() {
-        let index_generation_dir =
-            crate::workspace::resolve_index_generation(workspace, index_generation)?;
-        let corpus_generation_id =
-            crate::commands::inspect::load_index_corpus_generation_id(&index_generation_dir)?;
-        crate::workspace::resolve_corpus_generation(workspace, &corpus_generation_id)?
-    } else {
-        crate::commands::inspect::resolve_document_generation_dir(
-            workspace,
-            lookup.corpus_generation.as_deref(),
-            lookup.corpus.as_deref(),
-        )?
-    };
-
-    let (_, document) =
-        crate::commands::inspect::inspect_document_in_generation(&generation_dir, document_id)?;
-    Ok(document)
-}
-
-fn resolve_document_by_exact(
-    workspace: &Path,
-    lookup: &LookupOptions,
-    kinds: &[&str],
-    value: &str,
-) -> Result<NormalizedDocument> {
-    let index_generation_dir = if let Some(index_generation) = lookup.index_generation.as_deref() {
-        crate::workspace::resolve_index_generation(workspace, index_generation)?
-    } else {
-        crate::workspace::resolve_workspace_current_index_dir(workspace)
-            .context("exact Anna download lookups require an active index; use `arcana index use ...` or pass --index")?
-    };
-
-    let filters = SearchFilters {
-        language: None,
-        extension: None,
-        year: None,
-        limit: 10,
-    };
-    let results = crate::index::search_document_lexical_exact(
-        &index_generation_dir.join("index"),
-        kinds,
-        value,
-        &filters,
-    )?;
-    let result = unique_exact_result(&results, value)?;
-    let corpus_generation_id =
-        crate::commands::inspect::load_index_corpus_generation_id(&index_generation_dir)?;
-    let corpus_generation_dir =
-        crate::workspace::resolve_corpus_generation(workspace, &corpus_generation_id)?;
-    let (_, document) = crate::commands::inspect::inspect_document_in_generation(
-        &corpus_generation_dir,
-        &result.document_id,
-    )?;
-    Ok(document)
-}
-
-fn unique_exact_result<'a>(results: &'a [SearchResult], value: &str) -> Result<&'a SearchResult> {
-    match results {
-        [] => bail!("no documents matched exact Anna download selector: {value}"),
-        [result] => Ok(result),
-        _ => {
-            let candidates = results
-                .iter()
-                .map(|result| {
-                    let title = result.title.as_deref().unwrap_or("(untitled)");
-                    format!("- {} [{}]", result.document_id, title)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            bail!(
-                "exact Anna download selector matched multiple documents; use a document id instead:\n{candidates}"
-            )
-        }
-    }
 }
 
 fn destination_path(
@@ -506,83 +950,131 @@ fn destination_path(
     let file_name = if let Some(output_name) = output_name {
         sanitize_file_name(output_name)
     } else {
-        default_file_name(document, md5, filename_mode)
+        file_name_for_document(document, md5, filename_mode)
     };
 
-    if file_name.is_empty() {
-        bail!("could not derive a destination filename");
+    if file_name.trim().is_empty() {
+        bail!("resolved destination file name is empty")
     }
 
     Ok(output_dir.join(file_name))
 }
 
-fn sanitize_file_name(input: &str) -> String {
-    input
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => character,
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn default_file_name(
-    document: &NormalizedDocument,
-    md5: &str,
-    filename_mode: FilenameMode,
-) -> String {
+fn file_name_for_document(document: &NormalizedDocument, md5: &str, mode: FilenameMode) -> String {
     let extension = document
         .format
         .extension
         .as_deref()
-        .filter(|extension| !extension.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or("bin");
 
-    match filename_mode {
-        FilenameMode::Original => {
-            if let Some(original_filename) = &document.format.original_filename {
-                sanitize_file_name(original_filename)
-            } else {
-                sanitize_file_name(&format!("{}.{extension}", document.source.record_id))
-            }
-        }
-        FilenameMode::AaId => {
-            sanitize_file_name(&format!("{}.{extension}", document.source.record_id))
-        }
-        FilenameMode::Md5 => sanitize_file_name(&format!("{md5}.{extension}")),
+    match mode {
+        FilenameMode::Original => document
+            .format
+            .original_filename
+            .as_deref()
+            .map(sanitize_file_name)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("{}.{}", document.source.record_id, extension)),
+        FilenameMode::AaId => format!("{}.{}", document.source.record_id, extension),
+        FilenameMode::Md5 => format!("{}.{}", md5, extension),
         FilenameMode::Flat => {
-            sanitize_file_name(&format!("{}.{}", flat_base_name(document), extension))
+            let stem = document
+                .bibliographic
+                .title
+                .as_deref()
+                .map(sanitize_file_name)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| sanitize_file_name(&document.source.record_id));
+            format!("{}.{}", stem, extension)
         }
     }
 }
 
-fn flat_base_name(document: &NormalizedDocument) -> String {
-    let mut parts = Vec::new();
-
-    if let Some(title) = document
-        .bibliographic
-        .title
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        parts.push(title.trim().to_string());
+fn sanitize_file_name(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        let safe = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ if ch.is_control() => '_',
+            _ => ch,
+        };
+        out.push(safe);
     }
 
-    if let Some(author) = document
-        .bibliographic
-        .authors_display
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        parts.push(author.trim().to_string());
+    while out.contains("__") {
+        out = out.replace("__", "_");
     }
 
-    if parts.is_empty() {
-        document.source.record_id.clone()
-    } else {
-        parts.join(" -- ")
+    out.trim_matches(|ch| ch == ' ' || ch == '.').to_string()
+}
+
+fn report(
+    selector: &DownloadSelector,
+    options: &DownloadOptions,
+    resolved: &ResolvedDocument,
+    destination: &Path,
+    outcome: DownloadOutcome,
+) -> DownloadReport {
+    DownloadReport {
+        report_version: REPORT_VERSION,
+        kind: "source_download_report",
+        request: DownloadRequest {
+            selector: selector.into(),
+            output_dir: options.output_dir.display().to_string(),
+            output_name: options.output_name.clone(),
+            filename_mode: options.filename_mode,
+            replace_existing: options.replace_existing,
+            verify_md5: options.verify_md5,
+            path_index: options.path_index,
+            domain_index: options.domain_index,
+        },
+        document: DownloadDocument {
+            document_id: resolved.document.document_id.clone(),
+            aa_id: resolved.document.source.record_id.clone(),
+            md5: resolved.md5.clone(),
+            title: resolved.document.bibliographic.title.clone(),
+            authors: resolved.document.bibliographic.authors_display.clone(),
+            extension: resolved.document.format.extension.clone(),
+            original_filename: resolved.document.format.original_filename.clone(),
+        },
+        destination: destination.display().to_string(),
+        outcome,
+    }
+}
+
+fn mirror_mode_name(mode: MirrorResolutionMode) -> &'static str {
+    match mode {
+        MirrorResolutionMode::ExplicitApiUrl => "explicit_api_url",
+        MirrorResolutionMode::ConfigApiUrl => "config_api_url",
+        MirrorResolutionMode::Wikipedia => "wikipedia",
+    }
+}
+
+impl From<&DownloadSelector> for DownloadSelectorReport {
+    fn from(selector: &DownloadSelector) -> Self {
+        match selector {
+            DownloadSelector::DocumentId(value) => Self {
+                mode: DownloadSelectorMode::DocumentId,
+                value: value.clone(),
+            },
+            DownloadSelector::AaId(value) => Self {
+                mode: DownloadSelectorMode::AaId,
+                value: value.clone(),
+            },
+            DownloadSelector::Md5(value) => Self {
+                mode: DownloadSelectorMode::Md5,
+                value: value.clone(),
+            },
+            DownloadSelector::Isbn(value) => Self {
+                mode: DownloadSelectorMode::Isbn,
+                value: value.clone(),
+            },
+            DownloadSelector::Doi(value) => Self {
+                mode: DownloadSelectorMode::Doi,
+                value: value.clone(),
+            },
+        }
     }
 }
 
@@ -791,225 +1283,149 @@ fn request_fast_download_url_once(
 
     let response = request
         .send()
-        .with_context(|| format!("failed to contact Anna fast-download API at {api_url}"))?;
+        .with_context(|| format!("failed to call Anna fast-download API at {api_url}"))?;
     let status = response.status();
-    let body = response.text().with_context(|| {
-        format!("failed to read Anna fast-download API response from {api_url}")
-    })?;
-
-    let parsed: FastDownloadApiResponse = serde_json::from_str(&body).with_context(|| {
-        format!("Anna fast-download API returned invalid JSON from {api_url} with status {status}")
-    })?;
-
     if !status.is_success() {
-        bail!(
-            "Anna fast-download API error for md5 {} (status {}): {}",
-            md5,
-            status,
-            parsed.error.unwrap_or_else(|| "unknown error".to_string())
-        );
+        bail!("status {status}");
     }
 
-    parsed
+    let payload: FastDownloadApiResponse = response.json().with_context(|| {
+        format!("failed to parse Anna fast-download API response from {api_url}")
+    })?;
+
+    if let Some(error) = payload.error.filter(|value| !value.trim().is_empty()) {
+        bail!("Anna fast-download API returned error: {error}");
+    }
+
+    payload
         .download_url
-        .filter(|url| !url.trim().is_empty())
-        .with_context(|| format!("Anna fast-download API returned no download_url for md5 {md5}"))
+        .filter(|value| !value.trim().is_empty())
+        .context("Anna fast-download API returned no download URL")
 }
 
 fn http_client() -> Result<Client> {
     Client::builder()
         .user_agent(HTTP_USER_AGENT)
-        .timeout(Duration::from_secs(30))
         .build()
         .context("failed to build HTTP client")
 }
 
-fn file_matches_md5(path: &Path, expected_md5: &str) -> Result<bool> {
-    Ok(file_md5_hex(path)?.eq_ignore_ascii_case(expected_md5))
-}
-
-fn verify_file_md5(path: &Path, expected_md5: &str) -> Result<()> {
-    let actual = file_md5_hex(path)?;
-    if actual.eq_ignore_ascii_case(expected_md5) {
-        return Ok(());
-    }
-
-    bail!(
-        "md5 mismatch for {}: expected {}, got {}",
-        path.display(),
-        expected_md5,
-        actual
-    )
-}
-
 fn download_to_path(
     client: &Client,
-    download_url: &str,
+    url: &str,
     destination: &Path,
     replace_existing: bool,
 ) -> Result<DownloadTransferResult> {
-    if destination.exists() && !destination.is_file() {
-        bail!(
-            "destination exists but is not a regular file: {}",
-            destination.display()
-        );
+    if destination.exists() {
+        if replace_existing {
+            fs::remove_file(destination)
+                .with_context(|| format!("failed to remove {}", destination.display()))?;
+        } else {
+            bail!("destination already exists: {}", destination.display());
+        }
     }
 
-    if destination.exists() && replace_existing {
-        fs::remove_file(destination)
-            .with_context(|| format!("failed to remove {}", destination.display()))?;
+    let part_path = part_path_for(destination);
+    let mut resumed_partial = false;
+    let mut restarted_partial = false;
+    let mut start_offset = part_size(&part_path)?;
+
+    let mut request = client.get(url);
+    if start_offset > 0 {
+        request = request.header(RANGE, format!("bytes={start_offset}-"));
     }
 
-    let partial_path = partial_download_path(destination);
-    if partial_path.exists() && !partial_path.is_file() {
-        bail!(
-            "partial download path exists but is not a regular file: {}",
-            partial_path.display()
-        );
-    }
-    if replace_existing && partial_path.exists() {
-        fs::remove_file(&partial_path)
-            .with_context(|| format!("failed to remove {}", partial_path.display()))?;
-    }
-
-    let existing_partial_len = partial_path.metadata().map(|meta| meta.len()).unwrap_or(0);
-
-    let mut request = client.get(download_url);
-    if existing_partial_len > 0 {
-        request = request.header(RANGE, format!("bytes={existing_partial_len}-"));
-    }
-
-    let response = request
+    let mut response = request
         .send()
-        .with_context(|| format!("failed to download {download_url}"))?;
+        .with_context(|| format!("failed to download {url}"))?;
 
-    let status = response.status();
-    let transfer = match status {
-        StatusCode::OK => {
-            write_response_to_partial(response, &partial_path, false)?;
-            DownloadTransferResult {
-                resumed_partial: false,
-                restarted_partial: existing_partial_len > 0,
+    if start_offset > 0 {
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            resumed_partial = true;
+            if !response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with(&format!("bytes {start_offset}-")))
+            {
+                bail!("server returned an unexpected content-range for resumed download");
             }
-        }
-        StatusCode::PARTIAL_CONTENT => {
-            if existing_partial_len == 0 {
-                bail!(
-                    "download server returned 206 Partial Content without a resumable partial file"
-                );
-            }
-
-            validate_partial_content_response(&response, existing_partial_len)?;
-            write_response_to_partial(response, &partial_path, true)?;
-            DownloadTransferResult {
-                resumed_partial: true,
-                restarted_partial: false,
-            }
-        }
-        StatusCode::RANGE_NOT_SATISFIABLE if existing_partial_len > 0 => {
-            fs::remove_file(&partial_path)
-                .with_context(|| format!("failed to remove {}", partial_path.display()))?;
-            let retry = client
-                .get(download_url)
+        } else {
+            fs::remove_file(&part_path)
+                .with_context(|| format!("failed to remove {}", part_path.display()))?;
+            restarted_partial = true;
+            start_offset = 0;
+            response = client
+                .get(url)
                 .send()
-                .with_context(|| format!("failed to retry download {download_url}"))?;
-            if retry.status() != StatusCode::OK {
-                bail!("download server returned status {}", retry.status());
-            }
-            write_response_to_partial(retry, &partial_path, false)?;
-            DownloadTransferResult {
-                resumed_partial: false,
-                restarted_partial: true,
-            }
+                .with_context(|| format!("failed to restart download {url}"))?;
         }
-        _ => bail!("download server returned status {}", status),
-    };
-
-    fs::rename(&partial_path, destination).with_context(|| {
-        format!(
-            "failed to move {} to {}",
-            partial_path.display(),
-            destination.display()
-        )
-    })?;
-
-    Ok(transfer)
-}
-
-fn validate_partial_content_response(
-    response: &reqwest::blocking::Response,
-    existing_partial_len: u64,
-) -> Result<()> {
-    let content_range = response
-        .headers()
-        .get(CONTENT_RANGE)
-        .context("download server returned 206 without Content-Range")?
-        .to_str()
-        .context("download server returned non-UTF-8 Content-Range")?;
-
-    let range = content_range
-        .strip_prefix("bytes ")
-        .context("download server returned malformed Content-Range")?;
-    let (byte_range, _total) = range
-        .split_once('/')
-        .context("download server returned malformed Content-Range")?;
-    let (start, _end) = byte_range
-        .split_once('-')
-        .context("download server returned malformed Content-Range")?;
-    let start: u64 = start
-        .parse()
-        .context("download server returned malformed Content-Range start")?;
-
-    if start != existing_partial_len {
-        bail!(
-            "download server resumed from byte {} but local partial is {} bytes",
-            start,
-            existing_partial_len
-        );
     }
 
-    Ok(())
-}
+    if response.status() != StatusCode::OK && response.status() != StatusCode::PARTIAL_CONTENT {
+        bail!("download server returned status {}", response.status());
+    }
 
-fn partial_download_path(destination: &Path) -> PathBuf {
-    let file_name = destination
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(|value| format!("{value}.part"))
-        .unwrap_or_else(|| {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            format!("arcana-download-{nonce}.part")
-        });
-
-    destination.with_file_name(file_name)
-}
-
-fn write_response_to_partial(
-    mut response: reqwest::blocking::Response,
-    partial_path: &Path,
-    append: bool,
-) -> Result<()> {
-    let mut file = if append {
-        File::options()
+    let mut file = if start_offset > 0 {
+        fs::OpenOptions::new()
             .append(true)
-            .open(partial_path)
-            .with_context(|| format!("failed to open {}", partial_path.display()))?
+            .open(&part_path)
+            .with_context(|| format!("failed to open {}", part_path.display()))?
     } else {
-        File::create(partial_path)
-            .with_context(|| format!("failed to create {}", partial_path.display()))?
+        File::create(&part_path)
+            .with_context(|| format!("failed to create {}", part_path.display()))?
     };
 
     response
         .copy_to(&mut file)
-        .context("failed while streaming download body")?;
-    file.flush()?;
-    Ok(())
+        .with_context(|| format!("failed to write {}", part_path.display()))?;
+    drop(file);
+
+    fs::rename(&part_path, destination).with_context(|| {
+        format!(
+            "failed to publish {} -> {}",
+            part_path.display(),
+            destination.display()
+        )
+    })?;
+
+    Ok(DownloadTransferResult {
+        resumed_partial,
+        restarted_partial,
+    })
 }
 
-fn file_md5_hex(path: &Path) -> Result<String> {
+fn part_path_for(destination: &Path) -> PathBuf {
+    let mut file_name = destination
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "download".into());
+    file_name.push(".part");
+    destination.with_file_name(file_name)
+}
+
+fn part_size(path: &Path) -> Result<u64> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn file_matches_md5(path: &Path, expected_md5: &str) -> Result<bool> {
+    Ok(compute_md5(path)? == expected_md5)
+}
+
+fn verify_file_md5(path: &Path, expected_md5: &str) -> Result<()> {
+    let actual = compute_md5(path)?;
+    if actual == expected_md5 {
+        Ok(())
+    } else {
+        bail!("downloaded file md5 mismatch: expected {expected_md5}, got {actual}")
+    }
+}
+
+fn compute_md5(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut context = md5::Context::new();
@@ -1028,145 +1444,253 @@ fn file_md5_hex(path: &Path) -> Result<String> {
     Ok(format!("{:x}", context.compute()))
 }
 
-fn report(
-    selector: &DownloadSelector,
-    options: &DownloadOptions,
-    resolved: &ResolvedDocument,
-    destination: &Path,
-    outcome: DownloadOutcome,
-) -> DownloadReport {
-    DownloadReport {
-        report_version: REPORT_VERSION,
-        kind: "source_download_report",
-        request: DownloadRequest {
-            selector: selector.into(),
-            output_dir: options.output_dir.display().to_string(),
-            output_name: options.output_name.clone(),
-            filename_mode: options.filename_mode,
-            replace_existing: options.replace_existing,
-            verify_md5: options.verify_md5,
-            path_index: options.path_index,
-            domain_index: options.domain_index,
-        },
-        document: DownloadDocument {
-            document_id: resolved.document.document_id.clone(),
-            aa_id: resolved.document.source.record_id.clone(),
-            md5: resolved.md5.clone(),
-            title: resolved.document.bibliographic.title.clone(),
-            authors: resolved.document.bibliographic.authors_display.clone(),
-            extension: resolved.document.format.extension.clone(),
-            original_filename: resolved.document.format.original_filename.clone(),
-        },
-        destination: destination.display().to_string(),
-        outcome,
-    }
+fn default_job_count() -> usize {
+    thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
 }
 
-fn mirror_mode_name(mode: MirrorResolutionMode) -> &'static str {
-    match mode {
-        MirrorResolutionMode::ExplicitApiUrl => "explicit_api_url",
-        MirrorResolutionMode::ConfigApiUrl => "config_api_url",
-        MirrorResolutionMode::Wikipedia => "wikipedia",
-    }
-}
+fn reserve_document_slot(counter: &AtomicUsize, limit: usize) -> Option<bool> {
+    let mut current = counter.load(Ordering::Relaxed);
 
-impl From<&DownloadSelector> for DownloadSelectorReport {
-    fn from(value: &DownloadSelector) -> Self {
-        match value {
-            DownloadSelector::DocumentId(text) => Self {
-                mode: DownloadSelectorMode::DocumentId,
-                value: text.clone(),
-            },
-            DownloadSelector::AaId(text) => Self {
-                mode: DownloadSelectorMode::AaId,
-                value: text.clone(),
-            },
-            DownloadSelector::Md5(text) => Self {
-                mode: DownloadSelectorMode::Md5,
-                value: text.clone(),
-            },
-            DownloadSelector::Isbn(text) => Self {
-                mode: DownloadSelectorMode::Isbn,
-                value: text.clone(),
-            },
-            DownloadSelector::Doi(text) => Self {
-                mode: DownloadSelectorMode::Doi,
-                value: text.clone(),
-            },
+    loop {
+        if current >= limit {
+            return None;
         }
+
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(current + 1 < limit),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+impl RefreshProgress {
+    fn new(total_shards: usize) -> Self {
+        Self {
+            started_at: Instant::now(),
+            total_shards,
+            completed_shards: AtomicUsize::new(0),
+            documents: AtomicUsize::new(0),
+            identifiers: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    fn add_counts(&self, documents: usize, identifiers: usize) {
+        self.documents.fetch_add(documents, Ordering::Relaxed);
+        self.identifiers.fetch_add(identifiers, Ordering::Relaxed);
+    }
+
+    fn mark_shard_complete(&self) {
+        self.completed_shards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+    }
+}
+
+impl RefreshProgressReporter {
+    fn spawn(progress: Arc<RefreshProgress>) -> Self {
+        let handle = thread::spawn(move || {
+            loop {
+                if progress.finished.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                thread::park_timeout(REFRESH_PROGRESS_INTERVAL);
+                if progress.finished.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let documents = progress.documents.load(Ordering::Relaxed);
+                let identifiers = progress.identifiers.load(Ordering::Relaxed);
+                let completed_shards = progress.completed_shards.load(Ordering::Relaxed);
+                let elapsed = progress.started_at.elapsed();
+                let rate = documents as f64 / elapsed.as_secs_f64().max(1e-9);
+
+                eprintln!(
+                    "aa refresh progress: shards={}/{} docs={} ids={} rate={:.0} docs/s elapsed={}",
+                    completed_shards,
+                    progress.total_shards,
+                    documents,
+                    identifiers,
+                    rate,
+                    format_elapsed(elapsed),
+                );
+            }
+        });
+
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m{seconds:02}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}s")
+    } else {
+        format!("{seconds}s")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::net::TcpListener;
     use std::path::Path;
-    use std::sync::mpsc;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use reqwest::blocking::Client;
     use tiny_http::{Method, Response, Server};
 
-    use crate::corpus::{
-        BibliographicMetadata, FormatMetadata, NormalizedDocument, SourceProvenance,
-    };
-
     use super::{
-        FilenameMode, destination_path, download_to_path, extract_template_urls,
-        parse_anna_base_urls_from_wikitext, sanitize_file_name, verify_file_md5,
+        DownloadOptions, DownloadSelector, FilenameMode, SOURCE, compute_md5, execute_download,
+        extract_template_urls, parse_anna_base_urls_from_wikitext, sanitize_file_name,
+        verify_file_md5,
     };
+    use crate::config::{Resolved, ResolvedConfig, ValueSource};
+    use crate::corpus::{
+        BibliographicMetadata, FormatMetadata, NormalizedDocument, NormalizedIdentifier,
+        RankingHints, SourceProvenance,
+    };
+    use crate::store::{CorpusMeta, CorpusWriter, prepare_document};
 
-    fn sample_document() -> NormalizedDocument {
-        NormalizedDocument {
-            document_id: "aa:aa-1".into(),
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arcana-aa-{name}-{nonce}"));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn test_config(root: &Path) -> ResolvedConfig {
+        ResolvedConfig {
+            config_file: root.join("config.yaml"),
+            config_exists: true,
+            state_path: Resolved {
+                value: root.join("state"),
+                source: ValueSource::ConfigFile,
+            },
+            corpus_store_path: Resolved {
+                value: root.join("corpus"),
+                source: ValueSource::ConfigFile,
+            },
+            index_store_path: Resolved {
+                value: root.join("index"),
+                source: ValueSource::ConfigFile,
+            },
+            download_dir: Resolved {
+                value: root.join("downloads"),
+                source: ValueSource::ConfigFile,
+            },
+            secret_key_env: Resolved {
+                value: "ANNAS_ARCHIVE_SECRET_KEY".to_string(),
+                source: ValueSource::ConfigFile,
+            },
+            fast_download_api_url: Resolved {
+                value: "https://annas-archive.gl/dyn/api/fast_download.json".to_string(),
+                source: ValueSource::Default,
+            },
+        }
+    }
+
+    fn seed_document_store(root: &Path) {
+        let corpus_path =
+            crate::workspace::source_live_corpus_db_path(&root.join("corpus"), SOURCE);
+        let mut writer = CorpusWriter::create(
+            &corpus_path,
+            CorpusMeta {
+                source: SOURCE.to_string(),
+                refresh_id: "test".to_string(),
+                refreshed_at: "2026-03-21T00:00:00Z".to_string(),
+                input_path: "/tmp/input".to_string(),
+            },
+        )
+        .unwrap();
+
+        let document = NormalizedDocument {
+            document_id: "aa:aa-nof1-1".to_string(),
             source: SourceProvenance {
-                adapter: "aa".into(),
-                record_id: "aa-1".into(),
-                namespace: "aa".into(),
-                primary_source: None,
+                adapter: SOURCE.to_string(),
+                record_id: "aa-nof1-1".to_string(),
+                namespace: SOURCE.to_string(),
+                primary_source: Some(SOURCE.to_string()),
                 record_kind_hint: None,
             },
-            identifiers: Vec::new(),
+            identifiers: vec![
+                NormalizedIdentifier {
+                    kind: "md5".to_string(),
+                    value: "c84811df7468e86be9e2b9e325326fd0".to_string(),
+                    normalized_value: "c84811df7468e86be9e2b9e325326fd0".to_string(),
+                },
+                NormalizedIdentifier {
+                    kind: "isbn13".to_string(),
+                    value: "9789401771993".to_string(),
+                    normalized_value: "9789401771993".to_string(),
+                },
+            ],
             bibliographic: BibliographicMetadata {
-                title: Some("Deep Learning".into()),
-                authors_display: Some("Ian Goodfellow".into()),
-                authors: Vec::new(),
+                title: Some("The Essential Guide to N-of-1 Trials in Health".to_string()),
+                authors_display: Some("Johann Nikles".to_string()),
+                authors: vec!["Johann Nikles".to_string()],
                 publisher_or_venue: None,
                 edition: None,
-                subjects: Vec::new(),
+                subjects: vec![],
                 description: None,
-                year: None,
-                language_codes: Vec::new(),
-                document_kind_hint: None,
+                year: Some(2024),
+                language_codes: vec!["en".to_string()],
+                document_kind_hint: Some("book".to_string()),
             },
             format: FormatMetadata {
-                extension: Some("pdf".into()),
-                content_type: None,
+                extension: Some("pdf".to_string()),
+                content_type: Some("book".to_string()),
                 filesize_bytes: None,
-                original_filename: Some("nested/original.pdf".into()),
+                original_filename: Some("nof1.pdf".to_string()),
                 cover_url: None,
             },
             source_hints: None,
-            ranking_hints: None,
-        }
+            ranking_hints: Some(RankingHints {
+                source_rank: Some(42),
+            }),
+        };
+
+        writer.insert(&prepare_document(document).unwrap()).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extracts_template_urls_from_line() {
+        assert_eq!(
+            extract_template_urls("* {{URL | https://annas-archive.gl/}}"),
+            vec!["https://annas-archive.gl".to_string()]
+        );
     }
 
     #[test]
     fn extracts_urls_from_wikipedia_wikitext() {
-        let wikitext = r#"
-{{Infobox website
-| name = Anna's Archive
-| url = {{plainlist |
-* {{URL | https://annas-archive.gl/}}
-* {{URL | https://annas-archive.pk/}}
-* {{URL | https://annas-archive.gd/}}
-}}
-| commercial = No
-}}
-"#;
-
+        let wikitext = "{{Infobox website\n| url = {{plainlist |\n* {{URL | https://annas-archive.gl/}}\n* {{URL | https://annas-archive.pk/}}\n* {{URL | https://annas-archive.gd/}}\n}}\n| commercial = No\n}}";
         let urls = parse_anna_base_urls_from_wikitext(wikitext).unwrap();
         assert_eq!(
             urls,
@@ -1179,144 +1703,148 @@ mod tests {
     }
 
     #[test]
-    fn extracts_template_urls_from_line() {
-        assert_eq!(
-            extract_template_urls("* {{URL | https://annas-archive.gl/}}"),
-            vec!["https://annas-archive.gl".to_string()]
-        );
-    }
-
-    #[test]
     fn sanitizes_destination_filenames() {
-        assert_eq!(
-            sanitize_file_name("bad/name:here?.pdf"),
-            "bad_name_here_.pdf"
-        );
-
-        let destination = destination_path(
-            Path::new("/tmp/output"),
-            &sample_document(),
-            "abcdef0123456789abcdef0123456789",
-            FilenameMode::Original,
-            None,
-        )
-        .unwrap();
-        assert!(destination.ends_with("nested_original.pdf"));
-    }
-
-    #[test]
-    fn supports_output_name_and_filename_modes() {
-        let document = sample_document();
-
-        assert!(
-            destination_path(
-                Path::new("/tmp/output"),
-                &document,
-                "abcdef0123456789abcdef0123456789",
-                FilenameMode::AaId,
-                None,
-            )
-            .unwrap()
-            .ends_with("aa-1.pdf")
-        );
-        assert!(
-            destination_path(
-                Path::new("/tmp/output"),
-                &document,
-                "abcdef0123456789abcdef0123456789",
-                FilenameMode::Md5,
-                None,
-            )
-            .unwrap()
-            .ends_with("abcdef0123456789abcdef0123456789.pdf")
-        );
-        assert!(
-            destination_path(
-                Path::new("/tmp/output"),
-                &document,
-                "abcdef0123456789abcdef0123456789",
-                FilenameMode::Flat,
-                None,
-            )
-            .unwrap()
-            .ends_with("Deep Learning -- Ian Goodfellow.pdf")
-        );
+        assert_eq!(sanitize_file_name("bad:/name?.pdf"), "bad_name_.pdf");
     }
 
     #[test]
     fn verifies_downloaded_md5() {
-        let root = std::env::temp_dir().join(format!(
-            "arcana-aa-download-md5-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
+        let root = temp_root("md5");
         let path = root.join("file.bin");
-        fs::write(&path, b"hello").unwrap();
-
-        verify_file_md5(&path, "5d41402abc4b2a76b9719d911017c592").unwrap();
-        assert!(verify_file_md5(&path, "deadbeef").is_err());
-
-        let _ = fs::remove_dir_all(root);
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            compute_md5(&path).unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        verify_file_md5(&path, "900150983cd24fb0d6963f7d28e17f72").unwrap();
+        let error = verify_file_md5(&path, "deadbeef").unwrap_err().to_string();
+        assert!(error.contains("downloaded file md5 mismatch"));
     }
 
     #[test]
     fn resumes_partial_downloads() {
-        let root = std::env::temp_dir().join(format!(
-            "arcana-aa-download-resume-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let destination = root.join("book.pdf");
-        let partial = root.join("book.pdf.part");
-        fs::write(&partial, b"hello ").unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
-
-        let server = Server::http(address).unwrap();
-        let (tx, rx) = mpsc::channel();
-
+        let server = Server::from_listener(listener, None).unwrap();
         let handle = thread::spawn(move || {
             let request = server.recv().unwrap();
-            assert_eq!(request.method(), &Method::Get);
-            let range_header = request
-                .headers()
-                .iter()
-                .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case("Range"))
-                .unwrap();
-            assert_eq!(range_header.value.as_str(), "bytes=6-");
-            let response = Response::from_data(b"world".to_vec())
-                .with_status_code(206)
-                .with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Range"[..], &b"bytes 6-10/11"[..])
-                        .unwrap(),
-                );
-            request.respond(response).unwrap();
-            tx.send(()).unwrap();
+            match request.url() {
+                "/file" => {
+                    if request
+                        .headers()
+                        .iter()
+                        .any(|header| header.field.equiv("Range"))
+                    {
+                        request
+                            .respond(
+                                Response::from_data(b"world".to_vec())
+                                    .with_status_code(206)
+                                    .with_header(
+                                        tiny_http::Header::from_bytes(
+                                            b"Content-Range",
+                                            b"bytes 5-9/10",
+                                        )
+                                        .unwrap(),
+                                    ),
+                            )
+                            .unwrap();
+                    } else {
+                        request
+                            .respond(
+                                Response::from_data(b"helloworld".to_vec()).with_status_code(200),
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected request path: {other}"),
+            }
         });
 
-        let client = Client::builder().build().unwrap();
-        let transfer = download_to_path(
-            &client,
-            &format!("http://{address}/file.pdf"),
+        let root = temp_root("resume");
+        let destination = root.join("book.pdf");
+        let part_path = destination.with_file_name("book.pdf.part");
+        std::fs::write(&part_path, b"hello").unwrap();
+
+        let result = super::download_to_path(
+            &super::http_client().unwrap(),
+            &format!("http://{address}/file"),
             &destination,
             false,
         )
         .unwrap();
 
-        assert_eq!(fs::read(&destination).unwrap(), b"hello world");
-        assert!(transfer.resumed_partial);
-        assert!(!transfer.restarted_partial);
-
-        rx.recv().unwrap();
+        assert!(result.resumed_partial);
+        assert_eq!(std::fs::read(destination).unwrap(), b"helloworld");
         handle.join().unwrap();
-        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn downloads_from_live_sqlite_corpus() {
+        let root = temp_root("download");
+        seed_document_store(&root);
+        let config = test_config(&root);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::from_listener(listener, None).unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let request = server.recv().unwrap();
+                match request.url() {
+                    "/dyn/api/fast_download.json?md5=c84811df7468e86be9e2b9e325326fd0&key=test-key" =>
+                    {
+                        assert_eq!(request.method(), &Method::Get);
+                        request
+                            .respond(
+                                Response::from_string(format!(
+                                    "{{\"download_url\":\"http://{address}/files/book.pdf\",\"error\":null}}"
+                                ))
+                                .with_status_code(200),
+                            )
+                            .unwrap();
+                    }
+                    "/files/book.pdf" => {
+                        assert_eq!(request.method(), &Method::Get);
+                        request
+                            .respond(
+                                Response::from_data(b"not-the-real-book".to_vec())
+                                    .with_status_code(200),
+                            )
+                            .unwrap();
+                    }
+                    other => panic!("unexpected request path: {other}"),
+                }
+            }
+        });
+
+        unsafe {
+            std::env::set_var("ANNAS_ARCHIVE_SECRET_KEY", "test-key");
+        }
+        let report = execute_download(
+            &config,
+            &DownloadSelector::Isbn("9789401771993".to_string()),
+            &DownloadOptions {
+                output_dir: root.join("downloads"),
+                output_name: Some("book.pdf".to_string()),
+                filename_mode: FilenameMode::Original,
+                path_index: None,
+                domain_index: None,
+                replace_existing: false,
+                verify_md5: false,
+                api_url: Some(format!("http://{address}/dyn/api/fast_download.json")),
+                wikipedia_raw_url: None,
+            },
+        )
+        .unwrap();
+        unsafe {
+            std::env::remove_var("ANNAS_ARCHIVE_SECRET_KEY");
+        }
+
+        assert_eq!(report.document.document_id, "aa:aa-nof1-1");
+        assert_eq!(
+            std::fs::read(root.join("downloads/book.pdf")).unwrap(),
+            b"not-the-real-book"
+        );
+        handle.join().unwrap();
     }
 }

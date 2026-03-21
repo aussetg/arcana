@@ -17,6 +17,15 @@ pub fn config_file_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.yaml"))
 }
 
+pub fn state_dir() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("XDG_STATE_HOME") {
+        return Ok(PathBuf::from(path).join("arcana"));
+    }
+
+    let home = home_dir().context("HOME is not set")?;
+    Ok(home.join(".local/state/arcana"))
+}
+
 pub fn expand_tilde_path<P>(path: P) -> PathBuf
 where
     P: AsRef<Path>,

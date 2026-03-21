@@ -47,32 +47,31 @@ Use exact prefixes inside `query` when needed:
 
 ## Runner
 
-Use the in-process Rust benchmark runner against the active Tantivy workspace index:
+Use the in-process Rust benchmark runner against the live Anna Tantivy index:
 
 ```sh
 cargo run --release --example search_bench -- \
-  --workspace /path/to/arcana-workspace \
   --queries bench/search_queries.example.json
 ```
 
 Useful flags:
 
-- `--index <GENERATION>` — run against a specific index generation instead of the workspace current index
+- `--index-path <PATH>` — run against a specific Tantivy index directory instead of the live AA index from config
 - `--repeats N` — timed repetitions per case, default `5`
 - `--warmup N` — untimed warmup runs per case, default `1`
 - `--hit-ks 1,3,5,10` — hit@k checkpoints to score
 - `--json` — emit machine-readable JSON output
 - `--fail-on-miss` — exit non-zero if any quality case misses the largest configured hit@k
 
-The runner resolves the target index generation once and executes all cases in-process. That makes it suitable for ranking iterations without polluting the numbers with per-query CLI startup overhead.
+The runner resolves the target index once and executes all cases in-process. That makes it suitable for ranking iterations without polluting the numbers with per-query CLI startup overhead.
 
-By default it uses the workspace current index via:
+By default it uses the live AA index path from config:
 
 ```text
-<workspace>/current-index
+<index_store_path>/aa/tantivy/document_lexical/index
 ```
 
-or you can pin a specific generation with `--index idx_...`.
+or you can pin an explicit directory with `--index-path /path/to/index`.
 
 ## Tiny reproducible fixture benchmark
 
@@ -85,16 +84,23 @@ That pair is intentionally tiny.
 It is useful for:
 
 - smoke-testing the benchmark runner
-- checking that the workspace/index wiring works end to end
+- checking that the source/index wiring works end to end
 - checking that obvious known-item and exact lookups still work after ranking changes
 
 It is not large enough to say anything meaningful about real production latency or large-corpus ranking quality.
 
 Use the fixture benchmark as a regression check, not as the final evidence for architecture decisions.
 
+## Full live-AA measurement
+
+For full-source measurement of the current single-live pipeline, see:
+
+- `bench/MEASURE_AA.md`
+- `bench/measure_live_aa.sh`
+
 ## Suggested workflow
 
-1. Build and activate a Tantivy index generation.
+1. Build or refresh the live AA source.
 2. Add real cases using raw `query` strings that match how you actually use `arcana search`.
 3. Leave `expected_any_document_ids` empty while you are still curating.
 4. Run `search_bench --json` and inspect each case’s `top_hits`.

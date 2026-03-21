@@ -6,9 +6,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::config::file::load as load_file;
-use crate::config::path::{
-    config_dir, config_file_path, expand_tilde_path, home_dir, xdg_user_dir,
-};
+use crate::config::path::{config_file_path, expand_tilde_path, home_dir, state_dir, xdg_user_dir};
 
 const DEFAULT_SECRET_KEY_ENV: &str = "ANNAS_ARCHIVE_SECRET_KEY";
 const DEFAULT_FAST_DOWNLOAD_API_URL: &str = "https://annas-archive.gl/dyn/api/fast_download.json";
@@ -42,7 +40,9 @@ pub struct Resolved<T> {
 pub struct ResolvedConfig {
     pub config_file: PathBuf,
     pub config_exists: bool,
-    pub workspace_path: Resolved<PathBuf>,
+    pub state_path: Resolved<PathBuf>,
+    pub corpus_store_path: Resolved<PathBuf>,
+    pub index_store_path: Resolved<PathBuf>,
     pub download_dir: Resolved<PathBuf>,
     pub secret_key_env: Resolved<String>,
     pub fast_download_api_url: Resolved<String>,
@@ -53,18 +53,16 @@ pub fn resolve() -> Result<ResolvedConfig> {
     let config_exists = config_file.exists();
     let file = load_file(&config_file)?;
 
-    let workspace_path = file
-        .workspace_path
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| Resolved {
-            value: expand_tilde_path(value),
-            source: ValueSource::ConfigFile,
-        })
-        .unwrap_or(Resolved {
-            value: config_dir()?.join("workspace"),
-            source: ValueSource::Default,
-        });
+    let default_state_path = state_dir()?;
+    let state_path = resolve_path(file.state_path.as_deref(), default_state_path);
+    let corpus_store_path = resolve_path(
+        file.corpus_store_path.as_deref(),
+        state_path.value.join("corpora"),
+    );
+    let index_store_path = resolve_path(
+        file.index_store_path.as_deref(),
+        state_path.value.join("indexes"),
+    );
 
     let download_dir = if let Some(value) = file
         .download_dir
@@ -97,11 +95,26 @@ pub fn resolve() -> Result<ResolvedConfig> {
     Ok(ResolvedConfig {
         config_file,
         config_exists,
-        workspace_path,
+        state_path,
+        corpus_store_path,
+        index_store_path,
         download_dir,
         secret_key_env,
         fast_download_api_url,
     })
+}
+
+fn resolve_path(config_value: Option<&str>, default: PathBuf) -> Resolved<PathBuf> {
+    config_value
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| Resolved {
+            value: expand_tilde_path(value),
+            source: ValueSource::ConfigFile,
+        })
+        .unwrap_or(Resolved {
+            value: default,
+            source: ValueSource::Default,
+        })
 }
 
 fn resolve_string(config_value: Option<&str>, default: &str) -> Resolved<String> {
@@ -118,8 +131,16 @@ fn resolve_string(config_value: Option<&str>, default: &str) -> Resolved<String>
 }
 
 impl ResolvedConfig {
-    pub fn workspace_path(&self) -> PathBuf {
-        self.workspace_path.value.clone()
+    pub fn state_path(&self) -> PathBuf {
+        self.state_path.value.clone()
+    }
+
+    pub fn corpus_store_path(&self) -> PathBuf {
+        self.corpus_store_path.value.clone()
+    }
+
+    pub fn index_store_path(&self) -> PathBuf {
+        self.index_store_path.value.clone()
     }
 
     pub fn download_dir(&self) -> PathBuf {
@@ -166,10 +187,15 @@ mod tests {
     #[test]
     fn file_config_still_deserializes() {
         let config = serde_yaml::from_str::<FileConfig>(
-            "workspace_path: \"~/arcana/workspace\"\ndownload_dir: \"~/downloads/arcana\"\n",
+            "state_path: \"~/arcana/state\"\ncorpus_store_path: \"~/arcana/corpora\"\nindex_store_path: \"~/arcana/indexes\"\ndownload_dir: \"~/downloads/arcana\"\n",
         )
         .unwrap();
-        assert_eq!(config.workspace_path.as_deref(), Some("~/arcana/workspace"));
+        assert_eq!(config.state_path.as_deref(), Some("~/arcana/state"));
+        assert_eq!(
+            config.corpus_store_path.as_deref(),
+            Some("~/arcana/corpora")
+        );
+        assert_eq!(config.index_store_path.as_deref(), Some("~/arcana/indexes"));
         assert_eq!(config.download_dir.as_deref(), Some("~/downloads/arcana"));
     }
 

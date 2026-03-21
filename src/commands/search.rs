@@ -1,27 +1,16 @@
-use std::path::PathBuf;
-
 use anyhow::{Result, bail};
 use clap::Args;
 
+use crate::corpus::NormalizedDocument;
 use crate::output::search::SearchReport;
 use crate::query::{SearchFilters, SearchQueryMode, SearchSelection, resolve_search_selection};
 
+const SOURCE: &str = "aa";
+const INDEX_ENGINE: &str = "tantivy";
+const INDEX_KIND: &str = "document_lexical";
+
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Arcana workspace root for corpus/index generations (defaults to ~/.config/arcana/workspace)"
-    )]
-    pub workspace: Option<PathBuf>,
-
-    #[arg(
-        long,
-        value_name = "GENERATION",
-        help = "Index generation id or path (defaults to workspace current index)"
-    )]
-    pub index: Option<String>,
-
     #[arg(
         value_name = "QUERY",
         help = "Keyword query or exact prefix like isbn:..., doi:..., md5:..."
@@ -65,11 +54,6 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     if args.limit == 0 {
         bail!("--limit must be greater than zero");
     }
-    if let Some(index) = args.index.as_deref()
-        && index.trim().is_empty()
-    {
-        bail!("--index must not be empty");
-    }
 
     let selection = resolve_search_selection(args.query, args.isbn, args.doi, args.md5)?;
     let filters = SearchFilters {
@@ -79,67 +63,175 @@ fn run_inner(args: SearchArgs) -> Result<()> {
         limit: args.limit,
     };
 
-    let workspace = args
-        .workspace
-        .clone()
-        .unwrap_or(crate::workspace::default_workspace_path()?);
-    let index_generation_dir = if let Some(index) = args.index.as_deref() {
-        crate::workspace::resolve_index_generation(&workspace, index)?
-    } else {
-        crate::workspace::resolve_workspace_current_index_dir(&workspace)?
-    };
-    let index_dir = index_generation_dir.join("index");
+    let config = crate::config::resolve()?;
+    let corpus_path =
+        crate::workspace::source_live_corpus_db_path(&config.corpus_store_path(), SOURCE);
+    let index_dir = crate::workspace::source_live_index_dir(
+        &config.index_store_path(),
+        SOURCE,
+        INDEX_ENGINE,
+        INDEX_KIND,
+    );
 
     let (query_mode, query_text, results) = match selection {
-        SearchSelection::Keyword(query) => (
-            SearchQueryMode::Keyword,
-            query.clone(),
-            crate::index::search_document_lexical_index(&index_dir, &query, &filters)?,
-        ),
+        SearchSelection::Keyword(query) => {
+            if !index_dir.exists() {
+                bail!(
+                    "live index does not exist at {}; run `arcana source aa refresh ...` or `arcana source aa reindex` first",
+                    index_dir.display()
+                );
+            }
+
+            (
+                SearchQueryMode::Keyword,
+                query.clone(),
+                crate::index::search_document_lexical_index(&index_dir, &query, &filters)?,
+            )
+        }
         SearchSelection::Exact { mode, kinds, value } => (
             mode,
             value.clone(),
-            crate::index::search_document_lexical_exact(&index_dir, kinds, &value, &filters)?,
+            exact_search_results(&corpus_path, kinds, &value, &filters)?,
         ),
     };
 
-    let inspected_documents = if args.show_doc {
-        let corpus_generation_id =
-            crate::commands::inspect::load_index_corpus_generation_id(&index_generation_dir)?;
-        let corpus_generation_dir =
-            crate::workspace::resolve_corpus_generation(&workspace, &corpus_generation_id)?;
-
+    let documents = if args.show_doc {
         let mut documents = Vec::with_capacity(results.len());
         for result in &results {
-            let (_, document) = crate::commands::inspect::inspect_document_in_generation(
-                &corpus_generation_dir,
-                &result.document_id,
-            )?;
+            let document = crate::store::read_document(&corpus_path, &result.document_id)?
+                .ok_or_else(|| anyhow::anyhow!("document not found: {}", result.document_id))?;
             documents.push(document);
         }
-
-        Some((corpus_generation_id, documents))
+        Some(documents)
     } else {
         None
     };
 
     let mut report = SearchReport::new(query_mode, query_text, &filters, results);
-    if let Some((corpus_generation_id, documents)) = inspected_documents.as_ref() {
-        report = report.with_documents(corpus_generation_id.clone(), documents.clone());
+    if let Some(documents) = documents.as_ref() {
+        report = report.with_documents(SOURCE.to_string(), documents.clone());
     }
 
     if args.json {
         crate::output::search::print_json(&report)?;
     } else {
         crate::output::search::print_text(&report);
-        if let Some((corpus_generation_id, documents)) = inspected_documents {
+        if let Some(documents) = documents {
             for (index, document) in documents.iter().enumerate() {
                 println!("doc {}:", index + 1);
-                crate::commands::inspect::print_text(corpus_generation_id.as_str(), document);
+                print_document_text(document);
                 println!();
             }
         }
     }
 
     Ok(())
+}
+
+fn exact_search_results(
+    corpus_path: &std::path::Path,
+    kinds: &[&str],
+    value: &str,
+    filters: &SearchFilters,
+) -> Result<Vec<crate::model::SearchResult>> {
+    let mut documents = crate::store::read_documents_by_identifier(corpus_path, kinds, value)?;
+    documents.retain(|document| matches_filters(document, filters));
+    documents.sort_by(|left, right| {
+        source_rank(right)
+            .cmp(&source_rank(left))
+            .then_with(|| left.document_id.cmp(&right.document_id))
+    });
+
+    Ok(documents
+        .into_iter()
+        .take(filters.limit)
+        .map(search_result_from_document)
+        .collect())
+}
+
+fn matches_filters(document: &NormalizedDocument, filters: &SearchFilters) -> bool {
+    if let Some(language) = &filters.language {
+        let language = language.to_ascii_lowercase();
+        if !document
+            .bibliographic
+            .language_codes
+            .iter()
+            .any(|code| code == &language)
+        {
+            return false;
+        }
+    }
+
+    if let Some(extension) = &filters.extension
+        && document.format.extension.as_deref() != Some(extension.as_str())
+    {
+        return false;
+    }
+
+    if let Some(year) = filters.year
+        && document.bibliographic.year != Some(year)
+    {
+        return false;
+    }
+
+    true
+}
+
+fn search_result_from_document(document: NormalizedDocument) -> crate::model::SearchResult {
+    crate::model::SearchResult {
+        document_id: document.document_id,
+        aa_id: document.source.record_id,
+        title: document.bibliographic.title,
+        author: document.bibliographic.authors_display,
+        year: document.bibliographic.year,
+        language: document.bibliographic.language_codes.first().cloned(),
+        extension: document.format.extension,
+        publisher: document.bibliographic.publisher_or_venue,
+        primary_source: document.source.primary_source,
+        score_base_rank: document
+            .ranking_hints
+            .as_ref()
+            .and_then(|hints| hints.source_rank),
+        local_path: None,
+        bm25_score: None,
+    }
+}
+
+fn source_rank(document: &NormalizedDocument) -> i64 {
+    document
+        .ranking_hints
+        .as_ref()
+        .and_then(|hints| hints.source_rank)
+        .unwrap_or(i64::MIN)
+}
+
+fn print_document_text(document: &NormalizedDocument) {
+    println!("source: {}", SOURCE);
+    println!("document_id: {}", document.document_id);
+    println!("source_record_id: {}", document.source.record_id);
+
+    if let Some(title) = &document.bibliographic.title {
+        println!("title: {title}");
+    }
+    if let Some(authors_display) = &document.bibliographic.authors_display {
+        println!("authors: {authors_display}");
+    }
+    if let Some(year) = document.bibliographic.year {
+        println!("year: {year}");
+    }
+    if !document.bibliographic.language_codes.is_empty() {
+        println!(
+            "language_codes: {}",
+            document.bibliographic.language_codes.join(", ")
+        );
+    }
+    if !document.identifiers.is_empty() {
+        println!("identifiers:");
+        for identifier in &document.identifiers {
+            println!(
+                "  - {}={} (normalized={})",
+                identifier.kind, identifier.value, identifier.normalized_value
+            );
+        }
+    }
 }
