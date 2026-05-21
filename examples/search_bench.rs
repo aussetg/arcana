@@ -124,9 +124,23 @@ struct TopHitReport {
     document_id: String,
     aa_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    bm25_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extension: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_source: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -266,7 +280,7 @@ fn main() -> Result<()> {
     }
 
     let report = BenchReport {
-        report_version: 1,
+        report_version: 2,
         kind: "search_bench_report",
         target: BenchTargetReport {
             mode: "tantivy_workspace",
@@ -435,8 +449,15 @@ fn top_hit_report(result: &SearchResult) -> TopHitReport {
     TopHitReport {
         document_id: result.document_id.clone(),
         aa_id: result.aa_id.clone(),
+        bm25_score: result.bm25_score,
+        source_rank: result.score_base_rank,
         title: result.title.clone(),
         author: result.author.clone(),
+        year: result.year,
+        language: result.language.clone(),
+        extension: result.extension.clone(),
+        publisher: result.publisher.clone(),
+        primary_source: result.primary_source.clone(),
     }
 }
 

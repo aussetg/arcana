@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::corpus::{NormalizedDocument, normalize_identifier_value};
 
-pub const AA_CORPUS_LAYOUT: &str = "sharded_sqlite_v3";
-pub const AA_CORPUS_SCHEMA_VERSION: u32 = 3;
+pub const AA_CORPUS_LAYOUT: &str = "sharded_sqlite_v1";
+pub const AA_CORPUS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
 const SQLITE_BULK_PAGE_SIZE_BYTES: usize = 32 * 1024;

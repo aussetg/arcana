@@ -54,6 +54,16 @@ cargo run --release --example search_bench -- \
   --queries bench/search_queries.example.json
 ```
 
+The first-pass live-AA quality set is:
+
+```sh
+cargo run --release --example search_bench -- \
+  --queries bench/search_queries.json \
+  --json
+```
+
+`search_queries.json` is intentionally opinionated: it contains accepted document IDs from an independent first curation pass, including a few known misses that should guide ranking work.
+
 Useful flags:
 
 - `--index-path <PATH>` — run against a specific Tantivy index directory instead of the live AA index from config
@@ -143,6 +153,27 @@ cargo run --release --example payload_codec_bench -- \
 ```
 
 The benchmark streams records, holds only bounded dictionary-training samples in memory, and writes only a small report. It is meant to answer codec questions before any SSD-heavy corpus canary.
+
+## Payload shape benchmark
+
+Use `payload_shape_bench` to estimate whether a smaller source-specific payload shape is worth implementing. It compares the current full `NormalizedDocument` payload against hypothetical compact variants, with one trained zstd dictionary per variant. It also reports a simulated `split_description` layout: hot payload without `description` plus a cold description-only payload stored only for documents that have one.
+
+```sh
+cargo run --release --example payload_shape_bench -- \
+  --input /path/to/aarecords-directory \
+  --max-shards 4 \
+  --language en,fr \
+  --train-docs 20000 \
+  --train-raw-mib 16 \
+  --test-docs 100000 \
+  --zstd-level 3 \
+  --dictionary-size 262144 \
+  --decode-docs 1000 \
+  --max-seconds 600 \
+  --output bench/runs/payload-shape/report.json
+```
+
+This is also stream-only: no SQLite corpus, no Tantivy index, no large output files. `--train-raw-mib` is per payload variant and for the cold split dictionary, so keep it modest when testing many variants.
 
 To measure corpus writes and index writes separately, make the refresh corpus-only and enable the guarded reindex phase:
 

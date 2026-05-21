@@ -203,3 +203,12 @@ cargo run --release --example search_bench -- \
 ```
 
 See `bench/README.md` for details.
+
+Storage experiments that should not build a corpus/index first:
+
+```sh
+cargo run --release --example payload_codec_bench -- --input /path/to/aarecords --max-shards 4
+cargo run --release --example payload_shape_bench -- --input /path/to/aarecords --max-shards 4
+```
+
+`payload_shape_bench` includes a simulated description hot/cold split and writes only a small report.

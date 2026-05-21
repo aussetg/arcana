@@ -172,6 +172,26 @@ cargo run --release --example payload_codec_bench -- \
   | tee payload_codec_bench.json
 ```
 
+For payload shape experiments, use `payload_shape_bench`. It tests hypothetical compact payload variants and a simulated description hot/cold split without writing corpus/index artifacts:
+
+```sh
+cargo run --release --example payload_shape_bench -- \
+  --input /path/to/aarecords \
+  --max-shards 4 \
+  --language en,fr \
+  --train-docs 20000 \
+  --train-raw-mib 16 \
+  --test-docs 100000 \
+  --zstd-level 3 \
+  --dictionary-size 262144 \
+  --decode-docs 1000 \
+  --max-seconds 600 \
+  --json \
+  | tee payload_shape_bench.json
+```
+
+`--train-raw-mib` is per variant and for the cold split dictionary. Keep it bounded; this benchmark is meant to answer whether a compact or split payload is worth a later corpus rebuild.
+
 ## What to record
 
 At minimum, keep:

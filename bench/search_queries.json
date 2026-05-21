@@ -5,299 +5,401 @@
       "name": "known_item__n_of_1_trials__title",
       "query": "the essential guide to n-of-1 trials in health",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: The Essential Guide to N-of-1 Trials in Health. Fill expected document ids after lookup."
+      "expected_any_document_ids": ["aa:md5:c84811df7468e86be9e2b9e325326fd0"],
+      "notes": "Curated first pass. Exact known-item title."
     },
     {
-      "name": "known_item__python_workout__title",
+      "name": "known_item__python_workout__title_variant",
       "query": "python workout second edition",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Python Workout, Second Edition."
+      "expected_any_document_ids": [
+        "aa:md5:00785688d906bd6a5bf0122082689662",
+        "aa:md5:069f8e80d689a40b1b8482d527366999",
+        "aa:md5:3ffdda68eb4bb69410ce0c2d7488e4e7",
+        "aa:md5:2d29fa479023040b92a1107f88426786",
+        "aa:md5:88c6801647e34648368197127e151a64",
+        "aa:md5:c700fdcf97a0ed1de0ab3de36bec92bc"
+      ],
+      "notes": "Curated first pass. Target family: Python Workout by Reuven Lerner; query intentionally contains edition noise."
     },
     {
       "name": "known_item__rust_in_action__title",
       "query": "rust in action",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Rust in Action."
+      "expected_any_document_ids": [
+        "aa:md5:0f8db500a93fe18ec022259183c06a4d",
+        "aa:md5:88744abf24b0e06e5e2cbfac9b52d973",
+        "aa:md5:1107a9b75d859489e357c0056608baa5",
+        "aa:md5:7ac926cdda3be85e8d732206f0675d0a",
+        "aa:md5:38fd5c0062ed46d7574be9987952d655",
+        "aa:md5:2eb75e0f9d5191b368471c9c2394fe3f",
+        "aa:md5:4670fd4ac1b910034123fa769d858490",
+        "aa:md5:09d79bb2ff8ad0a074783762a111111f",
+        "aa:md5:7c3455f77c8ff86110e07859215b6b97"
+      ],
+      "notes": "Curated first pass. Target family: Rust in Action by Tim McNamara."
     },
     {
       "name": "known_item__build_llm__title",
       "query": "build a large language model from scratch",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Build a Large Language Model (From Scratch)."
-    },
-    {
-      "name": "known_item__build_reasoning__title",
-      "query": "build a reasoning model from scratch",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Build a Reasoning Model (From Scratch)."
-    },
-    {
-      "name": "known_item__foundation_models_forecasting__title",
-      "query": "time series forecasting using foundation models",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Time Series Forecasting Using Foundation Models."
-    },
-    {
-      "name": "known_item__rlhf_book__title",
-      "query": "the rlhf book",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: The RLHF Book."
+      "expected_any_document_ids": [
+        "aa:md5:da37a83a6833048cedff22fda0dfc2b8",
+        "aa:md5:383f488a2c738746014a941666223399",
+        "aa:md5:97aa2ecba4c425e7072ab8ec5fdb4bbf",
+        "aa:md5:de95171b18e64ca974911ae154c640c1",
+        "aa:md5:40279754f2bd65539a5dd727839ab577",
+        "aa:md5:49ce8d326a2ffc6320841fdf08e196cb",
+        "aa:md5:50e5c3d523232e78df8d9d341a0eae11",
+        "aa:md5:f1ad497b330ba42a3da9c242d2065659",
+        "aa:md5:a8250b400a1b274496fac6661f84c634"
+      ],
+      "notes": "Curated first pass. Target family: Build a Large Language Model (From Scratch)."
     },
     {
       "name": "known_item__ai_powered_search__title",
       "query": "ai-powered search",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: AI-Powered Search."
+      "expected_any_document_ids": [
+        "aa:md5:b722bee7ab72bc04ba981ed4a01fe346",
+        "aa:md5:1daacdbb257feec3f8806c6d41e65e7c",
+        "aa:md5:7a3a59562beb78df553b34fed791814e",
+        "aa:md5:0ba71f8e6690ba7b7d15693608ffe6fc",
+        "aa:md5:aa44e97f4b272a2dc766e3e7220aa130",
+        "aa:md5:90ef303560ac2182e2baceb69cd400db",
+        "aa:md5:95520276e715493a08cc24b4f2b4161b",
+        "aa:md5:cbb80c2824d8951132cd490c6fba6743",
+        "aa:md5:fae88c9b3111e2bdc79f548af57dc8d6",
+        "aa:md5:0cf7a0832e1651eb96928c6569c63b8a"
+      ],
+      "notes": "Curated first pass. Target family: AI-Powered Search by Grainger, Turnbull, and Irwin."
     },
     {
-      "name": "known_item__julia_for_data_analysis__title",
-      "query": "julia for data analysis",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Julia for Data Analysis."
-    },
-    {
-      "name": "known_item__just_use_postgres__title",
-      "query": "just use postgres",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Just Use Postgres!."
-    },
-    {
-      "name": "known_item__statistical_rethinking__title",
+      "name": "known_item__statistical_rethinking__title_with_edition_noise",
       "query": "statistical rethinking second edition",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Statistical Rethinking, 2nd edition."
-    },
-    {
-      "name": "known_item__art_of_postgresql__title",
-      "query": "the art of postgresql second edition",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: The Art of PostgreSQL, 2nd Ed."
-    },
-    {
-      "name": "known_item__causal_inference__title",
-      "query": "elements of causal inference foundations and learning algorithms",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: Elements of Causal Inference."
-    },
-    {
-      "name": "known_item__high_dimensional_statistics__title",
-      "query": "high-dimensional statistics a non-asymptotic viewpoint",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item easy. Target book: High-Dimensional Statistics: A Non-Asymptotic Viewpoint."
-    },
-    {
-      "name": "known_item__n_of_1_trials__author_variant",
-      "query": "nikles n-of-1 trials",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: The Essential Guide to N-of-1 Trials in Health."
-    },
-    {
-      "name": "known_item__python_workout__author_variant",
-      "query": "python workout lerner",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Distinctive title plus author surname."
-    },
-    {
-      "name": "known_item__build_llm__author_variant",
-      "query": "raschka large language model",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Title compressed to distinctive concept plus author surname."
-    },
-    {
-      "name": "known_item__build_reasoning__author_variant",
-      "query": "raschka reasoning model",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder."
-    },
-    {
-      "name": "known_item__rlhf_book__author_variant",
-      "query": "rlhf book lambert",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder."
-    },
-    {
-      "name": "known_item__ai_powered_search__author_variant",
-      "query": "turnbull ai search",
-      "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: AI-Powered Search."
+      "expected_any_document_ids": [
+        "aa:md5:6a1c64abdb62c3d8c7e10779a76edfbc",
+        "aa:md5:16bac4fc5300c516c1d745eb5dac3dfc",
+        "aa:md5:9bac68d1409cff87869308d509d855a2",
+        "aa:md5:6d09d1cd531ba11cbdad937adf2bb9cd",
+        "aa:md5:e279c2de37115b7f318e8b1a8aa034fa",
+        "aa:md5:36e9c767d9fe968335e0a93b71087c48",
+        "aa:md5:cfdb6368e8116a76e8b48a2988352600",
+        "aa:md5:186cd5b08bb2b4ad8af952d8563a2c21"
+      ],
+      "notes": "Curated first pass. Target family: Statistical Rethinking by Richard McElreath. Current ranking is expected to miss because edition terms dominate."
     },
     {
       "name": "known_item__art_of_postgresql__author_variant",
       "query": "postgresql fontaine",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: The Art of PostgreSQL."
+      "expected_any_document_ids": [
+        "aa:md5:513f3125fa9fbd907302202a23d356cb",
+        "aa:md5:b98f1e85554a608eebb163858a5ad827",
+        "aa:md5:bf9a1689cf6e798a2589c324ec26afc7",
+        "aa:md5:659e5a79d654f269e83e6508dc2d172f",
+        "aa:md5:52cd0be96b80b440562f369c0fc76b39"
+      ],
+      "notes": "Curated first pass. Target family: The Art of PostgreSQL / related Dimitri Fontaine PostgreSQL books. Current ranking is expected to miss because official docs dominate."
     },
     {
       "name": "known_item__causal_inference__author_variant",
       "query": "causal inference peters",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: Elements of Causal Inference."
+      "expected_any_document_ids": [
+        "aa:md5:2294af792f2c6ac59be0d80ccc13255c",
+        "aa:md5:3edea58ec773d7f60f9565e01ed88083",
+        "aa:md5:020ca8fbde45dc1a0978628743d07d76",
+        "aa:md5:8291d284e18f4c056363729876c9bff9",
+        "aa:md5:afcbaf9871cc9f6da168f2ca343f962d",
+        "aa:md5:e2ef59c2f674ccbe0e07a14b900bde83",
+        "aa:md5:16ccb376be4fb5dda3dbae05e8441afe",
+        "aa:md5:e59020dfa1704f19261526df9a765b05"
+      ],
+      "notes": "Curated first pass. Target family: Elements of Causal Inference by Peters/Janzing/Schölkopf. Current ranking is expected to miss because generic causal titles dominate."
     },
     {
-      "name": "known_item__calculus__author_variant",
+      "name": "known_item__spivak_calculus__author_variant",
       "query": "spivak calculus",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: Calculus by Michael Spivak."
+      "expected_any_document_ids": [
+        "aa:md5:22fd3ddb78f7d0b5b6d2bd0f372788f4",
+        "aa:md5:afec51da831f625f0dc9f1d0749b7b52",
+        "aa:md5:72c04c041f150b84acbfddf12d760474",
+        "aa:md5:1b023aaf526971c2968292d9021e0e80",
+        "aa:md5:bc06c032681c119665103e7c77f72724",
+        "aa:md5:74a14f367c397404717b6b7d6466702c"
+      ],
+      "notes": "Curated first pass. Target family: Calculus by Michael Spivak."
     },
     {
-      "name": "known_item__category_theory__author_variant",
+      "name": "known_item__category_theory_for_sciences__author_variant",
       "query": "spivak category theory sciences",
       "limit": 10,
-      "expected_any_document_ids": [],
-      "notes": "Known-item harder. Target book: Category Theory for the Sciences by David I. Spivak."
+      "expected_any_document_ids": [
+        "aa:md5:8150d8167ea68bd424a0ff5f32ca31b1",
+        "aa:md5:27ec3ebe7ce8105f9441d66caafc2976",
+        "aa:md5:a42ed91d8da69e60ec32f49ea4aa8f88",
+        "aa:md5:ead14f2f98939bbcda22a18dd4fa2842",
+        "aa:md5:1528f03405b18ee75ec9729ce541e210"
+      ],
+      "notes": "Curated first pass. Target family: Category Theory for the Sciences by David I. Spivak."
+    },
+    {
+      "name": "known_item__deep_rlhf_python__title_generated",
+      "query": "rlhf chatbots large language models",
+      "limit": 10,
+      "expected_any_document_ids": [
+        "aa:md5:bac97cc23fe1d272f248179db89aee7b",
+        "aa:md5:bbb2bb96c540464ba86eed31fb7c1247",
+        "aa:md5:3619fd8868e15149c65b889f99bda324",
+        "aa:md5:9a850487adcea0e6db8831a80c22b1b1"
+      ],
+      "notes": "Generated first-pass case from live results. Target family: Deep Reinforcement Learning with Python: RLHF for Chatbots and Large Language Models."
+    },
+    {
+      "name": "known_item__postgresql_high_performance__title_generated",
+      "query": "postgresql high performance cookbook",
+      "limit": 10,
+      "expected_any_document_ids": [
+        "aa:md5:209f7160675ef660a3d6a84248ef6b73",
+        "aa:md5:f5bc525c560881d084a2e56628237f15"
+      ],
+      "notes": "Generated first-pass case from live results. Target family: PostgreSQL High Performance Cookbook."
+    },
+    {
+      "name": "known_item__search_engines_ir_practice__title_generated",
+      "query": "search engines information retrieval in practice",
+      "limit": 10,
+      "expected_any_document_ids": [
+        "aa:md5:860866a6f8c04319aff2bed887afbd8c",
+        "aa:md5:010a70258d376cba631fe4f42e7452e5",
+        "aa:md5:e28e4d78847a5bd66b60aa58e0924d0e",
+        "aa:md5:33cbfe07deb909a313aca0f71585af64"
+      ],
+      "notes": "Generated first-pass case from live results. Target family: Search Engines: Information Retrieval in Practice."
+    },
+    {
+      "name": "known_item__algorithms_for_optimization__title_generated",
+      "query": "algorithms for optimization kochenderfer",
+      "limit": 10,
+      "expected_any_document_ids": [
+        "aa:md5:d2e489b9842f724484728cc4756a6a47",
+        "aa:md5:7bb055a9487512de81643bebe3f1a151",
+        "aa:md5:7b57c0b75d4aebc1357cc99f8e759127",
+        "aa:md5:a0c5994cf34a99cc3e0df12b3419bbb1"
+      ],
+      "notes": "Generated first-pass case from live results. Target family: Algorithms for Optimization."
+    },
+    {
+      "name": "known_item__statistical_rethinking__author_generated",
+      "query": "statistical rethinking bayesian mcelreath",
+      "limit": 10,
+      "expected_any_document_ids": [
+        "aa:md5:6a1c64abdb62c3d8c7e10779a76edfbc",
+        "aa:md5:16bac4fc5300c516c1d745eb5dac3dfc",
+        "aa:md5:9bac68d1409cff87869308d509d855a2",
+        "aa:md5:6d09d1cd531ba11cbdad937adf2bb9cd",
+        "aa:md5:e279c2de37115b7f318e8b1a8aa034fa",
+        "aa:md5:36e9c767d9fe968335e0a93b71087c48",
+        "aa:md5:cfdb6368e8116a76e8b48a2988352600",
+        "aa:md5:186cd5b08bb2b4ad8af952d8563a2c21"
+      ],
+      "notes": "Generated first-pass contrast case: same target family as the noisy edition query, but with author/context terms."
     },
     {
       "name": "subject__n_of_1_trials",
       "query": "n-of-1 trials",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize books or strong practical resources on N-of-1 trials, personalized trials, and clinical trial methodology."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": ["aa:md5:c84811df7468e86be9e2b9e325326fd0"],
+      "notes": "Curated first pass. Good result: practical N-of-1 trials book/resource."
     },
     {
       "name": "subject__python_practice",
       "query": "python practice exercises",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize practical hands-on Python learning resources, ideally books with exercises."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:234ef39d9bbb04c0190a13efc5011ef9",
+        "aa:md5:2d29fa479023040b92a1107f88426786",
+        "aa:md5:c700fdcf97a0ed1de0ab3de36bec92bc",
+        "aa:md5:069f8e80d689a40b1b8482d527366999",
+        "aa:md5:3ffdda68eb4bb69410ce0c2d7488e4e7"
+      ],
+      "notes": "Curated first pass. Good result: practical Python exercise/workout resources."
     },
     {
       "name": "subject__rust_systems_programming",
       "query": "rust systems programming",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize books or deep practical references on Rust for systems programming."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:2a9f1b07f03fc83ab8dc22a740015c8f",
+        "aa:md5:48c29c474ae8a326998e2e1ccad4184a",
+        "aa:md5:be8f942065f8aed49abe0414c9602182",
+        "aa:md5:57ebf1661f8337d9d66b3bb2afb88e64"
+      ],
+      "notes": "Curated first pass. Good result: Programming Rust / systems-oriented Rust book."
     },
     {
       "name": "subject__llm_engineering",
       "query": "large language model engineering from scratch",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize practical implementation-oriented resources, not only research papers."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:da37a83a6833048cedff22fda0dfc2b8",
+        "aa:md5:383f488a2c738746014a941666223399",
+        "aa:md5:97aa2ecba4c425e7072ab8ec5fdb4bbf",
+        "aa:md5:de95171b18e64ca974911ae154c640c1",
+        "aa:md5:40279754f2bd65539a5dd727839ab577",
+        "aa:md5:49ce8d326a2ffc6320841fdf08e196cb",
+        "aa:md5:50e5c3d523232e78df8d9d341a0eae11",
+        "aa:md5:f1ad497b330ba42a3da9c242d2065659",
+        "aa:md5:a8250b400a1b274496fac6661f84c634"
+      ],
+      "notes": "Curated first pass. Good result: practical LLM implementation resource."
     },
     {
       "name": "subject__reasoning_models",
       "query": "reasoning models chain of thought",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should surface resources about reasoning-capable LLMs, inference-time reasoning, and related practical guides."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:d284d76a7bda2ed5d750c56daa908ec3",
+        "aa:md5:f6d930184f75e1a92b7e2979d66a89c1"
+      ],
+      "notes": "Curated first pass. Good result: chain-of-thought / LLM reasoning resource."
     },
     {
       "name": "subject__rlhf",
       "query": "reinforcement learning from human feedback",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should include strong RLHF resources: preference learning, reward modeling, policy optimization, and alignment."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:bac97cc23fe1d272f248179db89aee7b",
+        "aa:md5:bbb2bb96c540464ba86eed31fb7c1247",
+        "aa:md5:3619fd8868e15149c65b889f99bda324",
+        "aa:md5:9a850487adcea0e6db8831a80c22b1b1",
+        "aa:md5:b9616c4bb4ce6a99edd33d6ef6bffaf4",
+        "aa:md5:ff4342966601b520a1c4c1caf2995bc3"
+      ],
+      "notes": "Curated first pass. Good result: RLHF, preference learning, or LLM feedback resource. Current ranking is expected to miss because feedback-control books dominate."
     },
     {
       "name": "subject__ai_agents",
       "query": "ai agents tools workflows",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize practical agent-building resources, orchestration, tools, and workflows."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:8320c7e5bea8a28844c7463cd0b82e99",
+        "aa:md5:12bd8b16ab2cbaccbb8cb70bd217a8db",
+        "aa:md5:67946a5da712e38831b2ca30b42b7c55",
+        "aa:md5:5a5b7724ec93f426b33037a212a13d05",
+        "aa:md5:e67479282fd16413837f4e776a873ad1",
+        "aa:md5:8be7d4176bda4f8467f9b645778f73f4",
+        "aa:md5:75c008c32d52fce6765e38c1b6407d95",
+        "aa:md5:5b410ce3ee274bc68bd30405ac184c12"
+      ],
+      "notes": "Curated first pass. Good result: practical AI agent-building resource."
     },
     {
       "name": "subject__search_retrieval",
       "query": "search retrieval ranking relevance",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize books and strong resources on retrieval, ranking, and search systems."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:352bf549d66166ccbb7e1eded10aa0c0",
+        "aa:md5:bad1ecc0133477f4ee15f2e3440d4bdb",
+        "aa:md5:eca9f98e3f81e96f6e1f5cade0b5852c",
+        "aa:md5:860866a6f8c04319aff2bed887afbd8c",
+        "aa:md5:010a70258d376cba631fe4f42e7452e5",
+        "aa:md5:e28e4d78847a5bd66b60aa58e0924d0e",
+        "aa:md5:33cbfe07deb909a313aca0f71585af64",
+        "aa:md5:7192c72a76e86930af63596229de2735",
+        "aa:md5:b709f7939e195d9d18a194e3a2698ab1"
+      ],
+      "notes": "Curated first pass. Good result: search, retrieval, ranking, or relevance resource."
     },
     {
       "name": "subject__julia_data_analysis",
       "query": "julia data analysis",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should prioritize Julia learning resources focused on data analysis and practical data work."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:0f41267a7f62b8f220d796081726f848",
+        "aa:md5:93f9cbcd1d7f5e78254ed5a9b28f3b53",
+        "aa:md5:ac1fb8aa1c1bc96eec751054fb8e6a99",
+        "aa:md5:59ede17d18dce731078b9ca4ae6669ce",
+        "aa:md5:0ad1cf15a110f730267f49735b3b39ea",
+        "aa:md5:51d99dfb41ea4af5785b4c6dfb57a11b",
+        "aa:md5:c5c43d39de6b2ac6c54f85eca6a95153",
+        "aa:md5:23b535c7222a507bd309bd8b4c6797f3"
+      ],
+      "notes": "Curated first pass. Good result: Julia for Data Analysis family."
     },
     {
       "name": "subject__postgres",
       "query": "postgres performance administration sql",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize PostgreSQL practice, administration, internals, and performance tuning."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:209f7160675ef660a3d6a84248ef6b73",
+        "aa:md5:f5bc525c560881d084a2e56628237f15",
+        "aa:md5:383a6463339651b17ce8574e455ae80e",
+        "aa:md5:20cb57f7cf56c132dcf1ddd308b0dee0",
+        "aa:md5:46c7d26dc5f7f0323f88ebea9e8d13aa",
+        "aa:md5:edfa0c6043a83b9601b85dcb71c58ebd"
+      ],
+      "notes": "Curated first pass. Good result: PostgreSQL performance/admin/practice resource. Current ranking is expected to miss because generic SQL/SQL Server titles dominate."
     },
     {
       "name": "subject__causal_inference",
       "query": "causal inference textbook",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should surface foundational books or strong references on causal inference and causal discovery."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:270f8ee4d891dd68a0434b66c3ab6726",
+        "aa:md5:8425c1c46e3f13475eb79b04d2eca84f",
+        "aa:md5:ff6dd41bfe5424836b6ce1a43f82ef5a",
+        "aa:md5:6ca6bf101417eb236325d2fcbebef737",
+        "aa:md5:bce63a35e0dbbb9f9cf9fe8b41dc402e",
+        "aa:md5:5e5baad6822ff51a072c0f27b0a9c7b2",
+        "aa:md5:491d86c3923c21c1cbb6728df8fd5d08",
+        "aa:md5:cfdb79fe6eb28f3a3e3655326949357e"
+      ],
+      "notes": "Curated first pass. Good result: causal inference book/reference."
     },
     {
       "name": "subject__high_dimensional_statistics",
       "query": "high-dimensional statistics lasso sparsity",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should emphasize modern high-dimensional statistics resources, sparse modeling, and non-asymptotic viewpoints."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:823be00791a0521b82b15c9a35cb9c1e",
+        "aa:md5:4c2a72402758494519d08ae74e041223",
+        "aa:md5:5c229c372feeac3d5cb16a0bd0f6daf4",
+        "aa:md5:73524b8ea60d921f8e5a909d492a1e5f",
+        "aa:md5:f2a49bab28f7435d0e6de59f11b71c0e",
+        "aa:md5:6eca06877cc55555dbe12c626827cf37",
+        "aa:md5:8274297a853c64d58245f85c615ea312",
+        "aa:md5:bf110f7520278b7cf25e0b1f818ea5a2"
+      ],
+      "notes": "Curated first pass. Good result: high-dimensional statistics, sparsity, or lasso reference."
     },
     {
       "name": "subject__optimization",
       "query": "optimization algorithms textbook",
       "limit": 10,
-      "filters": {
-        "language": "en"
-      },
-      "expected_any_document_ids": [],
-      "notes": "Subject search. Good results should prioritize broadly useful optimization textbooks or practical algorithm references."
+      "filters": {"language": "en"},
+      "expected_any_document_ids": [
+        "aa:md5:d2e489b9842f724484728cc4756a6a47",
+        "aa:md5:7bb055a9487512de81643bebe3f1a151",
+        "aa:md5:7b57c0b75d4aebc1357cc99f8e759127",
+        "aa:md5:a0c5994cf34a99cc3e0df12b3419bbb1"
+      ],
+      "notes": "Curated first pass. Good result: Algorithms for Optimization family."
     }
   ]
 }

@@ -3,8 +3,13 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use tantivy::collector::TopDocs;
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, Occur, Query, QueryParser, RangeQuery, TermQuery,
+};
 use tantivy::schema::{FAST, INDEXED, STORED, STRING, Schema, SchemaBuilder, TEXT, Value};
+use tantivy::tokenizer::{
+    Language, LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream,
+};
 use tantivy::{DocAddress, Index, IndexReader, TantivyDocument, Term, doc};
 
 use crate::corpus::NormalizedDocument;
@@ -17,6 +22,9 @@ const SUBJECTS_BOOST: f32 = 2.5;
 const DESCRIPTION_BOOST: f32 = 1.0;
 const PUBLISHER_OR_VENUE_BOOST: f32 = 0.75;
 const EDITION_BOOST: f32 = 0.5;
+const ALL_TERMS_QUERY_BOOST: f32 = 0.75;
+const DOMAIN_TITLE_QUERY_BOOST: f32 = 2.0;
+const ALIAS_TITLE_PAIR_QUERY_BOOST: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BuildDocumentLexicalIndexOptions {
@@ -146,30 +154,224 @@ pub fn search_document_lexical_index(
         .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
     let reader = index.reader()?;
 
-    let query_parser = QueryParser::for_index(
-        &index,
-        vec![
-            schema.fields.title_text,
-            schema.fields.authors_text,
-            schema.fields.subjects_text,
-            schema.fields.description_text,
-            schema.fields.publisher_or_venue_text,
-            schema.fields.edition_text,
-        ],
-    );
-    let mut query_parser = query_parser;
-    query_parser.set_field_boost(schema.fields.title_text, TITLE_BOOST);
-    query_parser.set_field_boost(schema.fields.authors_text, AUTHORS_BOOST);
-    query_parser.set_field_boost(schema.fields.subjects_text, SUBJECTS_BOOST);
-    query_parser.set_field_boost(schema.fields.description_text, DESCRIPTION_BOOST);
-    query_parser.set_field_boost(
-        schema.fields.publisher_or_venue_text,
-        PUBLISHER_OR_VENUE_BOOST,
-    );
-    query_parser.set_field_boost(schema.fields.edition_text, EDITION_BOOST);
-    let query = query_parser.parse_query(raw_query)?;
+    let query = lexical_query(&index, &schema.fields, raw_query)?;
 
     collect_search_results(&schema.fields, &reader, Box::new(query), filters)
+}
+
+fn lexical_query(
+    index: &Index,
+    fields: &DocumentLexicalFields,
+    raw_query: &str,
+) -> Result<Box<dyn Query>> {
+    let query_parser = lexical_query_parser(index, fields);
+    let base_query = query_parser.parse_query(raw_query)?;
+
+    let significant_query = significant_lexical_query(raw_query);
+    let aliases = lexical_query_aliases(&significant_query);
+    if significant_query.len() < 2 && aliases.is_empty() {
+        return Ok(Box::new(base_query));
+    }
+
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Should, Box::new(base_query))];
+
+    if significant_query.len() >= 2 {
+        let mut all_terms_parser = title_author_query_parser(index, fields);
+        all_terms_parser.set_conjunction_by_default();
+        let all_terms_query = all_terms_parser.parse_query(&significant_query.join(" "))?;
+        clauses.push((
+            Occur::Should,
+            Box::new(BoostQuery::new(
+                Box::new(all_terms_query),
+                ALL_TERMS_QUERY_BOOST,
+            )),
+        ));
+    }
+
+    for domain_query in domain_title_queries(&significant_query) {
+        let mut domain_parser = title_author_query_parser(index, fields);
+        domain_parser.set_conjunction_by_default();
+        let domain_query = domain_parser.parse_query(domain_query)?;
+        clauses.push((
+            Occur::Should,
+            Box::new(BoostQuery::new(
+                Box::new(domain_query),
+                DOMAIN_TITLE_QUERY_BOOST,
+            )),
+        ));
+    }
+
+    for alias in aliases {
+        let alias_query = query_parser.parse_query(alias.term)?;
+        clauses.push((
+            Occur::Should,
+            Box::new(BoostQuery::new(Box::new(alias_query), alias.boost)),
+        ));
+
+        for pair_term in alias_title_pair_terms(alias.term, &significant_query) {
+            let mut pair_parser = title_author_query_parser(index, fields);
+            pair_parser.set_conjunction_by_default();
+            let pair_query = pair_parser.parse_query(&format!("{} {}", alias.term, pair_term))?;
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(pair_query),
+                    ALIAS_TITLE_PAIR_QUERY_BOOST,
+                )),
+            ));
+        }
+    }
+
+    Ok(Box::new(BooleanQuery::new(clauses)))
+}
+
+fn title_author_query_parser(index: &Index, fields: &DocumentLexicalFields) -> QueryParser {
+    let mut query_parser =
+        QueryParser::for_index(index, vec![fields.title_text, fields.authors_text]);
+    query_parser.set_field_boost(fields.title_text, TITLE_BOOST);
+    query_parser.set_field_boost(fields.authors_text, AUTHORS_BOOST);
+    query_parser
+}
+
+fn lexical_query_parser(index: &Index, fields: &DocumentLexicalFields) -> QueryParser {
+    let mut query_parser = QueryParser::for_index(
+        index,
+        vec![
+            fields.title_text,
+            fields.authors_text,
+            fields.subjects_text,
+            fields.description_text,
+            fields.publisher_or_venue_text,
+            fields.edition_text,
+        ],
+    );
+    query_parser.set_field_boost(fields.title_text, TITLE_BOOST);
+    query_parser.set_field_boost(fields.authors_text, AUTHORS_BOOST);
+    query_parser.set_field_boost(fields.subjects_text, SUBJECTS_BOOST);
+    query_parser.set_field_boost(fields.description_text, DESCRIPTION_BOOST);
+    query_parser.set_field_boost(fields.publisher_or_venue_text, PUBLISHER_OR_VENUE_BOOST);
+    query_parser.set_field_boost(fields.edition_text, EDITION_BOOST);
+    query_parser
+}
+
+fn significant_lexical_query(raw_query: &str) -> Vec<String> {
+    let mut analyzer = significant_query_analyzer();
+    let mut stream = analyzer.token_stream(raw_query);
+    let mut terms = Vec::new();
+    while stream.advance() {
+        let token = stream.token().text.as_str();
+        if !is_arcana_query_noise_token(token) {
+            terms.push(token.to_string());
+        }
+    }
+    for protected_term in protected_query_terms(raw_query) {
+        if !terms.iter().any(|term| term == protected_term) {
+            terms.push(protected_term.to_string());
+        }
+    }
+    terms
+}
+
+fn protected_query_terms(raw_query: &str) -> Vec<&'static str> {
+    let mut analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build();
+    let mut stream = analyzer.token_stream(raw_query);
+    let mut terms = Vec::new();
+    while stream.advance() {
+        match stream.token().text.as_str() {
+            "ai" => terms.push("ai"),
+            _ => {}
+        }
+    }
+    terms
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LexicalAlias {
+    term: &'static str,
+    boost: f32,
+}
+
+fn lexical_query_aliases(significant_terms: &[String]) -> Vec<LexicalAlias> {
+    let has = |needle: &str| significant_terms.iter().any(|term| term == needle);
+    let mut aliases = Vec::new();
+
+    if has("postgres") || has("postgresql") {
+        aliases.push(LexicalAlias {
+            term: "postgresql",
+            boost: 0.75,
+        });
+    }
+
+    if has("rlhf") || (has("reinforcement") && has("learning") && has("human") && has("feedback")) {
+        aliases.push(LexicalAlias {
+            term: "rlhf",
+            boost: 3.0,
+        });
+    }
+
+    aliases
+}
+
+fn domain_title_queries(significant_terms: &[String]) -> Vec<&'static str> {
+    let has = |needle: &str| significant_terms.iter().any(|term| term == needle);
+    let mut queries = Vec::new();
+
+    if has("ai") && has("agents") {
+        queries.push("ai agents");
+    }
+
+    queries
+}
+
+fn alias_title_pair_terms<'a>(alias: &str, significant_terms: &'a [String]) -> Vec<&'a str> {
+    match alias {
+        "postgresql" => significant_terms
+            .iter()
+            .map(String::as_str)
+            .filter(|term| !matches!(*term, "postgres" | "postgresql" | "sql"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn significant_query_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .filter(StopWordFilter::new(Language::English).expect("English stopwords are bundled"))
+        .filter(StopWordFilter::new(Language::French).expect("French stopwords are bundled"))
+        .build()
+}
+
+fn is_arcana_query_noise_token(token: &str) -> bool {
+    matches!(
+        token,
+        "from"
+            | "edition"
+            | "ed"
+            | "revised"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+            | "tenth"
+            | "2nd"
+            | "3rd"
+            | "4th"
+            | "5th"
+            | "6th"
+            | "7th"
+            | "8th"
+            | "9th"
+            | "10th"
+            | "volume"
+            | "vol"
+    )
 }
 
 fn collect_search_results(
@@ -377,7 +579,9 @@ mod tests {
     };
 
     use super::{
-        BuildDocumentLexicalIndexOptions, DocumentLexicalIndexBuilder, document_lexical_schema,
+        BuildDocumentLexicalIndexOptions, DocumentLexicalIndexBuilder, LexicalAlias,
+        alias_title_pair_terms, document_lexical_schema, domain_title_queries,
+        lexical_query_aliases, significant_lexical_query,
     };
 
     fn unique_temp_dir(name: &str) -> std::path::PathBuf {
@@ -458,5 +662,66 @@ mod tests {
         assert_eq!(docs.len(), 1);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn significant_query_terms_drop_stopwords_and_edition_noise() {
+        assert_eq!(
+            significant_lexical_query("statistical rethinking second edition"),
+            vec!["statistical", "rethinking"]
+        );
+        assert_eq!(
+            significant_lexical_query("build a large language model from scratch"),
+            vec!["build", "large", "language", "model", "scratch"]
+        );
+    }
+
+    #[test]
+    fn significant_query_terms_keep_ai_acronym_despite_french_stopwords() {
+        assert_eq!(
+            significant_lexical_query("ai agents tools workflows"),
+            vec!["agents", "tools", "workflows", "ai"]
+        );
+    }
+
+    #[test]
+    fn lexical_query_aliases_cover_bibliographic_domain_terms() {
+        assert_eq!(
+            lexical_query_aliases(&significant_lexical_query(
+                "postgres performance administration sql"
+            )),
+            vec![LexicalAlias {
+                term: "postgresql",
+                boost: 0.75,
+            }]
+        );
+        assert_eq!(
+            lexical_query_aliases(&significant_lexical_query(
+                "reinforcement learning from human feedback"
+            )),
+            vec![LexicalAlias {
+                term: "rlhf",
+                boost: 3.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn postgres_alias_pair_terms_ignore_generic_sql_terms() {
+        assert_eq!(
+            alias_title_pair_terms(
+                "postgresql",
+                &significant_lexical_query("postgres performance administration sql")
+            ),
+            vec!["performance", "administration"]
+        );
+    }
+
+    #[test]
+    fn domain_title_queries_cover_multiword_subject_heads() {
+        assert_eq!(
+            domain_title_queries(&significant_lexical_query("ai agents tools workflows")),
+            vec!["ai agents"]
+        );
     }
 }

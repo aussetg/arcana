@@ -78,6 +78,10 @@ rustc-ice-*.txt
 
 ## Temporary files
 *~
+
+## Arcana local benchmark output
+/bench/canaries/
+/bench/runs/
 \#*
 \#*\#
 .#*
