@@ -60,6 +60,15 @@ arcana source aa refresh \
   --input ~/Datasets/aa/elasticsearch
 ```
 
+Or build a smaller language-limited live corpus on purpose:
+
+```sh
+arcana source aa refresh \
+  --input ~/Datasets/aa/elasticsearch \
+  --language en \
+  --language fr
+```
+
 Inspect current state:
 
 ```sh
@@ -93,17 +102,38 @@ Rebuild only the live index from the current live SQLite corpus:
 arcana source aa reindex
 ```
 
+For measurement runs, you can publish only the corpus and remove any stale live index:
+
+```sh
+arcana source aa refresh \
+  --input ~/Datasets/aa/elasticsearch \
+  --no-index
+
+arcana source aa reindex
+```
+
+Exact lookup still works after `--no-index`; keyword search requires `reindex`.
+
 ## Storage model
 
 Arcana no longer keeps user-visible corpus/index generations around.
 
 For each source there is one live pair:
 
-- one live SQLite corpus store
+- one live SQLite corpus directory
 - one live Tantivy index
 
 Refreshes build into staging paths and then publish atomically into the live paths.
 Old live artifacts are replaced instead of accumulating forever.
+
+For AA, the live corpus now contains:
+
+- `manifest.yaml`
+- `router.sqlite`
+- one SQLite DB per AA input shard under `shards/`
+
+Exact identifier lookup still works, but it now fans out across shard-local SQLite DBs instead of depending on one giant monolithic corpus database.
+Each shard keeps document rows payload-first, assigns a shard-local integer `doc_seq`, and uses that compact key in shard-local identifier tables/indexes. Tantivy does not duplicate exact ISBN/DOI/MD5 fields.
 
 ## Configuration
 

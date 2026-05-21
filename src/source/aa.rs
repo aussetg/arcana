@@ -1,9 +1,8 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +20,10 @@ use time::macros::format_description;
 use crate::config::ResolvedConfig;
 use crate::corpus::NormalizedDocument;
 use crate::output::report::REPORT_VERSION;
-use crate::store::{CorpusMeta, CorpusStats, CorpusWriter, PreparedDocument, prepare_document};
+use crate::store::{
+    AaCorpusManifest, AaSubsetSpec, CorpusStats, ShardCorpusMeta, ShardCorpusWriter,
+    ShardManifestEntry, build_router, prepare_document,
+};
 
 const SOURCE: &str = "aa";
 const INDEX_ENGINE: &str = "tantivy";
@@ -35,7 +37,8 @@ const HTTP_USER_AGENT: &str = concat!(
     " (personal local-first retrieval CLI)"
 );
 const REFRESH_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
-const PREPARED_BATCH_SIZE: usize = 512;
+const PREPARED_BATCH_SIZE: usize = 128;
+const DEFAULT_REFRESH_JOB_CAP: usize = 6;
 const INDEX_PROGRESS_BATCH_SIZE: usize = 100_000;
 
 #[derive(Debug, Clone)]
@@ -43,7 +46,9 @@ pub struct RefreshOptions {
     pub input: PathBuf,
     pub max_shards: Option<usize>,
     pub max_records: Option<usize>,
+    pub subset: Option<AaSubsetSpec>,
     pub jobs: Option<usize>,
+    pub build_index: bool,
     pub writer_threads: Option<usize>,
     pub writer_memory_mb: usize,
 }
@@ -64,9 +69,15 @@ pub struct RefreshReport {
     pub refreshed_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subset: Option<AaSubsetSpec>,
     pub corpus_path: String,
     pub index_path: String,
+    pub index_built: bool,
+    pub shard_count: usize,
+    pub parsed_document_count: usize,
     pub document_count: usize,
+    pub filtered_out_document_count: usize,
     pub identifier_count: usize,
 }
 
@@ -76,9 +87,16 @@ pub struct LiveState {
     pub refresh_id: String,
     pub refreshed_at: String,
     pub input_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subset: Option<AaSubsetSpec>,
     pub corpus_path: String,
     pub index_path: String,
+    #[serde(default = "default_index_built")]
+    pub index_built: bool,
+    pub shard_count: usize,
+    pub parsed_document_count: usize,
     pub document_count: usize,
+    pub filtered_out_document_count: usize,
     pub identifier_count: usize,
 }
 
@@ -245,6 +263,10 @@ struct ResolvedMirrorSet {
     api_urls: Vec<String>,
 }
 
+fn default_index_built() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct FastDownloadApiResponse {
     download_url: Option<String>,
@@ -253,6 +275,9 @@ struct FastDownloadApiResponse {
 
 #[derive(Debug)]
 struct ShardTask {
+    shard_id: usize,
+    shard_index: usize,
+    total_shards: usize,
     shard_path: PathBuf,
 }
 
@@ -260,15 +285,30 @@ struct ShardTask {
 struct ShardProducerConfig {
     max_records: Option<usize>,
     record_budget: Option<Arc<AtomicUsize>>,
+    subset: Option<AaSubsetSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct ShardRefreshSummary {
+    shard_id: usize,
+    input_shard_name: String,
+    parsed_document_count: usize,
+    document_count: usize,
+    filtered_out_document_count: usize,
+    identifier_count: usize,
 }
 
 #[derive(Debug)]
 struct RefreshProgress {
     started_at: Instant,
     total_shards: usize,
+    active_shards: AtomicUsize,
     completed_shards: AtomicUsize,
-    documents: AtomicUsize,
-    identifiers: AtomicUsize,
+    parsed_documents: AtomicUsize,
+    retained_documents: AtomicUsize,
+    filtered_out_documents: AtomicUsize,
+    retained_identifiers: AtomicUsize,
+    last_shard_completed_at: Mutex<Option<Instant>>,
     finished: AtomicBool,
 }
 
@@ -283,10 +323,10 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
     if matches!(options.max_records, Some(0)) {
         bail!("--max-records must be greater than zero when provided");
     }
-    if options.writer_memory_mb == 0 {
+    if options.build_index && options.writer_memory_mb == 0 {
         bail!("--writer-memory-mb must be greater than zero");
     }
-    if matches!(options.writer_threads, Some(0)) {
+    if options.build_index && matches!(options.writer_threads, Some(0)) {
         bail!("--writer-threads must be greater than zero when provided");
     }
 
@@ -302,7 +342,7 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
     ))?;
 
     let staging_corpus_path =
-        crate::workspace::source_staging_corpus_db_path(&corpus_store_path, SOURCE, &refresh_id);
+        crate::workspace::source_staging_corpus_dir(&corpus_store_path, SOURCE, &refresh_id);
     let staging_index_dir = crate::workspace::source_staging_index_dir(
         &index_store_path,
         SOURCE,
@@ -314,39 +354,49 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
     crate::workspace::remove_path_if_exists(&staging_index_dir)?;
 
     let result = (|| -> Result<RefreshReport> {
-        let stats = ingest_to_sqlite(
+        let stats = build_sharded_corpus(
             &staging_corpus_path,
             &options.input,
             &refresh_id,
             &refreshed_at,
             options,
         )?;
-        build_index_from_corpus(
-            &staging_corpus_path,
-            &staging_index_dir,
-            options.writer_threads,
-            options.writer_memory_mb,
-        )?;
 
-        let live_corpus_path =
-            crate::workspace::source_live_corpus_db_path(&corpus_store_path, SOURCE);
+        let live_corpus_path = crate::workspace::source_live_corpus_dir(&corpus_store_path, SOURCE);
         let live_index_dir = crate::workspace::source_live_index_dir(
             &index_store_path,
             SOURCE,
             INDEX_ENGINE,
             INDEX_KIND,
         );
-        crate::workspace::publish_file(&staging_corpus_path, &live_corpus_path)?;
-        crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
+        if options.build_index {
+            build_index_from_corpus(
+                &staging_corpus_path,
+                &staging_index_dir,
+                options.writer_threads,
+                options.writer_memory_mb,
+            )?;
+        }
+        crate::workspace::publish_directory(&staging_corpus_path, &live_corpus_path)?;
+        if options.build_index {
+            crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
+        } else {
+            crate::workspace::remove_path_if_exists(&live_index_dir)?;
+        }
 
         let state = LiveState {
             source: SOURCE.to_string(),
             refresh_id: refresh_id.clone(),
             refreshed_at: refreshed_at.clone(),
             input_path: options.input.display().to_string(),
+            subset: options.subset.clone(),
             corpus_path: live_corpus_path.display().to_string(),
             index_path: live_index_dir.display().to_string(),
+            index_built: options.build_index,
+            shard_count: stats.shard_count,
+            parsed_document_count: stats.parsed_document_count,
             document_count: stats.document_count,
+            filtered_out_document_count: stats.filtered_out_document_count,
             identifier_count: stats.identifier_count,
         };
         crate::workspace::write_yaml_atomic(
@@ -362,9 +412,14 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
             refresh_id,
             refreshed_at,
             input_path: Some(options.input.display().to_string()),
+            subset: state.subset.clone(),
             corpus_path: state.corpus_path,
             index_path: state.index_path,
+            index_built: state.index_built,
+            shard_count: state.shard_count,
+            parsed_document_count: state.parsed_document_count,
             document_count: state.document_count,
+            filtered_out_document_count: state.filtered_out_document_count,
             identifier_count: state.identifier_count,
         })
     })();
@@ -428,9 +483,14 @@ pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Res
             refresh_id: refresh_id.clone(),
             refreshed_at: refreshed_at.clone(),
             input_path: current.input_path.clone(),
+            subset: current.subset.clone(),
             corpus_path: current.corpus_path.clone(),
             index_path: live_index_dir.display().to_string(),
+            index_built: true,
+            shard_count: stats.shard_count,
+            parsed_document_count: stats.parsed_document_count,
             document_count: stats.document_count,
+            filtered_out_document_count: stats.filtered_out_document_count,
             identifier_count: stats.identifier_count,
         };
         crate::workspace::write_yaml_atomic(
@@ -446,9 +506,14 @@ pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Res
             refresh_id,
             refreshed_at,
             input_path: None,
+            subset: state.subset.clone(),
             corpus_path: state.corpus_path,
             index_path: state.index_path,
+            index_built: state.index_built,
+            shard_count: state.shard_count,
+            parsed_document_count: state.parsed_document_count,
             document_count: state.document_count,
+            filtered_out_document_count: state.filtered_out_document_count,
             identifier_count: state.identifier_count,
         })
     })();
@@ -469,7 +534,12 @@ pub fn load_live_state(config: &ResolvedConfig) -> Result<Option<LiveState>> {
     serde_yaml::from_str(
         &fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?,
     )
-    .with_context(|| format!("failed to parse {}", path.display()))
+    .with_context(|| {
+        format!(
+            "failed to parse {}; if this is from an older AA live-state layout, run `arcana source aa refresh ...` again",
+            path.display()
+        )
+    })
     .map(Some)
 }
 
@@ -479,7 +549,12 @@ pub fn show_live_state(config: &ResolvedConfig) -> Result<Option<ShowReport>> {
     };
 
     let corpus_size_bytes = crate::fsutil::tree_size(Path::new(&state.corpus_path))?;
-    let index_size_bytes = crate::fsutil::tree_size(Path::new(&state.index_path))?;
+    let index_path = Path::new(&state.index_path);
+    let index_size_bytes = if index_path.exists() {
+        crate::fsutil::tree_size(index_path)?
+    } else {
+        0
+    };
 
     Ok(Some(ShowReport {
         report_version: REPORT_VERSION,
@@ -499,9 +574,17 @@ pub fn print_refresh_text(report: &RefreshReport) {
     if let Some(input_path) = &report.input_path {
         println!("input_path: {input_path}");
     }
+    print_subset_text(report.subset.as_ref());
     println!("corpus_path: {}", report.corpus_path);
     println!("index_path: {}", report.index_path);
+    println!("index_built: {}", report.index_built);
+    println!("shard_count: {}", report.shard_count);
+    println!("parsed_document_count: {}", report.parsed_document_count);
     println!("document_count: {}", report.document_count);
+    println!(
+        "filtered_out_document_count: {}",
+        report.filtered_out_document_count
+    );
     println!("identifier_count: {}", report.identifier_count);
 }
 
@@ -510,12 +593,36 @@ pub fn print_show_text(report: &ShowReport) {
     println!("refresh_id: {}", report.state.refresh_id);
     println!("refreshed_at: {}", report.state.refreshed_at);
     println!("input_path: {}", report.state.input_path);
+    print_subset_text(report.state.subset.as_ref());
     println!("corpus_path: {}", report.state.corpus_path);
     println!("corpus_size: {}", report.corpus_size);
     println!("index_path: {}", report.state.index_path);
+    println!("index_built: {}", report.state.index_built);
     println!("index_size: {}", report.index_size);
+    println!("shard_count: {}", report.state.shard_count);
+    println!(
+        "parsed_document_count: {}",
+        report.state.parsed_document_count
+    );
     println!("document_count: {}", report.state.document_count);
+    println!(
+        "filtered_out_document_count: {}",
+        report.state.filtered_out_document_count
+    );
     println!("identifier_count: {}", report.state.identifier_count);
+}
+
+pub fn print_subset_text(subset: Option<&AaSubsetSpec>) {
+    match subset {
+        Some(subset) if subset.is_active() => {
+            println!("subset.languages_any: {}", subset.languages_any.join(", "));
+            println!(
+                "subset.include_unknown_language: {}",
+                subset.include_unknown_language
+            );
+        }
+        _ => println!("subset: full"),
+    }
 }
 
 pub fn execute_download(
@@ -523,8 +630,7 @@ pub fn execute_download(
     selector: &DownloadSelector,
     options: &DownloadOptions,
 ) -> Result<DownloadReport> {
-    let corpus_path =
-        crate::workspace::source_live_corpus_db_path(&config.corpus_store_path(), SOURCE);
+    let corpus_path = crate::workspace::source_live_corpus_dir(&config.corpus_store_path(), SOURCE);
     let resolved = resolve_document(&corpus_path, selector)?;
 
     if resolved.document.source.adapter != SOURCE {
@@ -599,7 +705,43 @@ pub fn print_mirrors_text(report: &MirrorReport) {
     }
 }
 
-fn ingest_to_sqlite(
+pub fn subset_from_language_filters(values: &[String]) -> Result<Option<AaSubsetSpec>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+
+    let mut languages = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(normalize_language_filter)
+        .collect::<Result<Vec<_>>>()?;
+    languages.sort();
+    languages.dedup();
+
+    Ok(Some(AaSubsetSpec {
+        languages_any: languages,
+        include_unknown_language: false,
+    }))
+}
+
+fn normalize_language_filter(value: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        bail!("--language must not be empty");
+    }
+    if !normalized
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        bail!(
+            "invalid --language value {:?}; expected only ascii letters, digits, or '-'",
+            value
+        );
+    }
+    Ok(normalized)
+}
+
+fn build_sharded_corpus(
     corpus_path: &Path,
     input: &Path,
     refresh_id: &str,
@@ -610,6 +752,9 @@ fn ingest_to_sqlite(
     if shards.is_empty() {
         bail!("no input shards found under {}", input.display());
     }
+
+    fs::create_dir_all(crate::workspace::source_corpus_shards_dir(corpus_path))
+        .with_context(|| format!("failed to create {}", corpus_path.display()))?;
 
     let jobs = options.jobs.unwrap_or_else(default_job_count);
     let progress = Arc::new(RefreshProgress::new(shards.len()));
@@ -622,83 +767,108 @@ fn ingest_to_sqlite(
         jobs,
     );
 
-    let (sender, receiver) = sync_channel::<Vec<PreparedDocument>>(jobs.max(1) * 2);
-    let writer_progress = progress.clone();
-    let writer_path = corpus_path.to_path_buf();
-    let writer_input = input.display().to_string();
-    let writer_refresh_id = refresh_id.to_string();
-    let writer_refreshed_at = refreshed_at.to_string();
-    let writer = thread::spawn(move || -> Result<CorpusStats> {
-        let mut writer = CorpusWriter::create(
-            &writer_path,
-            CorpusMeta {
-                source: SOURCE.to_string(),
-                refresh_id: writer_refresh_id,
-                refreshed_at: writer_refreshed_at,
-                input_path: writer_input,
-            },
-        )?;
-
-        for batch in receiver {
-            let mut batch_identifiers = 0usize;
-            for document in &batch {
-                batch_identifiers += document.identifier_count();
-                writer.insert(document)?;
-            }
-            writer_progress.add_counts(batch.len(), batch_identifiers);
-        }
-
-        writer.finish()
-    });
-
     let shard_tasks: Vec<_> = shards
         .into_iter()
-        .map(|shard_path| ShardTask { shard_path })
+        .enumerate()
+        .map(|(shard_index, shard_path)| ShardTask {
+            shard_id: shard_id_from_path(&shard_path).unwrap_or(shard_index),
+            shard_index,
+            total_shards: progress.total_shards,
+            shard_path,
+        })
         .collect();
-    let producer_config = Arc::new(ShardProducerConfig {
+    let shard_config = Arc::new(ShardProducerConfig {
         max_records: options.max_records,
         record_budget,
+        subset: options.subset.clone(),
     });
-    let producer_progress = progress.clone();
-    let producer = thread::spawn(move || -> Result<()> {
+
+    let result = (|| -> Result<CorpusStats> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
             .build()
             .context("failed to build AA refresh worker pool")?;
 
-        pool.install(|| {
+        let mut summaries = pool.install(|| {
             shard_tasks
                 .par_iter()
-                .try_for_each_with(sender, |sender, task| {
-                    prepare_shard_batches(task, sender, &producer_config, &producer_progress)
+                .map(|task| {
+                    refresh_shard_to_sqlite(
+                        corpus_path,
+                        task,
+                        input,
+                        refresh_id,
+                        refreshed_at,
+                        &shard_config,
+                        &progress,
+                    )
                 })
-        })
-    });
+                .collect::<Result<Vec<_>>>()
+        })?;
 
-    let producer_result = producer
-        .join()
-        .map_err(|_| anyhow::anyhow!("AA refresh producer thread panicked"))?;
+        summaries.sort_by_key(|summary| summary.shard_id);
+        let manifest = build_corpus_manifest(
+            input,
+            refresh_id,
+            refreshed_at,
+            options.subset.clone(),
+            &summaries,
+        );
+        crate::store::write_manifest(corpus_path, &manifest)?;
+        build_router(corpus_path, &manifest)?;
+        Ok(manifest.stats)
+    })();
+
     progress.finish();
     reporter.join();
-    let writer_result = writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("AA refresh writer thread panicked"))?;
-
-    producer_result?;
-    writer_result
+    result
 }
 
-fn prepare_shard_batches(
+fn refresh_shard_to_sqlite(
+    corpus_path: &Path,
     task: &ShardTask,
-    sender: &SyncSender<Vec<PreparedDocument>>,
+    input: &Path,
+    refresh_id: &str,
+    refreshed_at: &str,
     config: &ShardProducerConfig,
     progress: &RefreshProgress,
-) -> Result<()> {
+) -> Result<ShardRefreshSummary> {
+    progress.mark_shard_started();
+    let shard_started_at = Instant::now();
+    let shard_name = task
+        .shard_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("(unknown)")
+        .to_string();
+    eprintln!(
+        "aa refresh shard start: {}/{} shard_id={} {}",
+        task.shard_index + 1,
+        task.total_shards,
+        task.shard_id,
+        shard_name,
+    );
+
+    let shard_db_path = crate::workspace::source_corpus_shard_db_path(corpus_path, task.shard_id);
+    let mut writer = ShardCorpusWriter::create(
+        &shard_db_path,
+        ShardCorpusMeta {
+            source: SOURCE.to_string(),
+            refresh_id: refresh_id.to_string(),
+            refreshed_at: refreshed_at.to_string(),
+            input_path: input.display().to_string(),
+            input_shard_name: shard_name.clone(),
+            shard_id: task.shard_id,
+        },
+    )?;
+
     let mut batch = Vec::with_capacity(PREPARED_BATCH_SIZE);
+    let mut parsed_document_count = 0usize;
+    let mut filtered_out_document_count = 0usize;
 
     crate::extract::stream_records(&task.shard_path, |record| {
-        let continue_after_write = if let Some(limit) = config.max_records {
-            let Some(continue_after_write) = reserve_document_slot(
+        let continue_after_record = if let Some(limit) = config.max_records {
+            let Some(continue_after_record) = reserve_document_slot(
                 config
                     .record_budget
                     .as_deref()
@@ -707,30 +877,129 @@ fn prepare_shard_batches(
             ) else {
                 return Ok(false);
             };
-            continue_after_write
+            continue_after_record
         } else {
             true
         };
 
-        let prepared = prepare_document(NormalizedDocument::from_aa_record(record))?;
-        batch.push(prepared);
-        if batch.len() >= PREPARED_BATCH_SIZE {
-            sender
-                .send(std::mem::take(&mut batch))
-                .context("failed to send prepared AA batch")?;
+        parsed_document_count += 1;
+        progress.mark_document_parsed();
+
+        let document = NormalizedDocument::from_aa_record(record);
+        if let Some(subset) = config.subset.as_ref()
+            && !subset.matches(&document)
+        {
+            filtered_out_document_count += 1;
+            progress.mark_document_filtered_out();
+            return Ok(continue_after_record);
         }
 
-        Ok(continue_after_write)
+        batch.push(prepare_document(document)?);
+        if batch.len() >= PREPARED_BATCH_SIZE {
+            flush_prepared_batch(&mut writer, &mut batch, progress)?;
+        }
+
+        Ok(continue_after_record)
     })?;
 
     if !batch.is_empty() {
-        sender
-            .send(batch)
-            .context("failed to send prepared AA batch")?;
+        flush_prepared_batch(&mut writer, &mut batch, progress)?;
     }
 
+    let summary = writer.finish(parsed_document_count, filtered_out_document_count)?;
     progress.mark_shard_complete();
+    eprintln!(
+        "aa refresh shard done: {}/{} shard_id={} {} parsed={} retained={} filtered={} ids={} elapsed={}",
+        task.shard_index + 1,
+        task.total_shards,
+        task.shard_id,
+        shard_name,
+        summary.parsed_document_count,
+        summary.document_count,
+        summary.filtered_out_document_count,
+        summary.identifier_count,
+        format_elapsed(shard_started_at.elapsed()),
+    );
+
+    Ok(ShardRefreshSummary {
+        shard_id: summary.shard_id,
+        input_shard_name: summary.input_shard_name,
+        parsed_document_count: summary.parsed_document_count,
+        document_count: summary.document_count,
+        filtered_out_document_count: summary.filtered_out_document_count,
+        identifier_count: summary.identifier_count,
+    })
+}
+
+fn flush_prepared_batch(
+    writer: &mut ShardCorpusWriter,
+    batch: &mut Vec<crate::store::PreparedDocument>,
+    progress: &RefreshProgress,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+
+    let identifier_count = batch
+        .iter()
+        .map(crate::store::PreparedDocument::identifier_count)
+        .sum::<usize>();
+    writer.insert_batch(batch)?;
+    progress.mark_documents_retained(batch.len(), identifier_count);
+    batch.clear();
     Ok(())
+}
+
+fn build_corpus_manifest(
+    input: &Path,
+    refresh_id: &str,
+    refreshed_at: &str,
+    subset: Option<AaSubsetSpec>,
+    summaries: &[ShardRefreshSummary],
+) -> AaCorpusManifest {
+    let mut stats = CorpusStats::default();
+    let mut shards = Vec::with_capacity(summaries.len());
+
+    for summary in summaries {
+        stats.merge(&CorpusStats {
+            shard_count: 1,
+            parsed_document_count: summary.parsed_document_count,
+            document_count: summary.document_count,
+            filtered_out_document_count: summary.filtered_out_document_count,
+            identifier_count: summary.identifier_count,
+        });
+        shards.push(ShardManifestEntry {
+            shard_id: summary.shard_id,
+            input_shard_name: summary.input_shard_name.clone(),
+            db_path: format!("shards/{:05}.sqlite", summary.shard_id),
+            parsed_document_count: summary.parsed_document_count,
+            document_count: summary.document_count,
+            filtered_out_document_count: summary.filtered_out_document_count,
+            identifier_count: summary.identifier_count,
+        });
+    }
+
+    AaCorpusManifest {
+        kind: "aa_corpus_manifest".to_string(),
+        layout: crate::store::AA_CORPUS_LAYOUT.to_string(),
+        schema_version: crate::store::AA_CORPUS_SCHEMA_VERSION,
+        source: SOURCE.to_string(),
+        refresh_id: refresh_id.to_string(),
+        refreshed_at: refreshed_at.to_string(),
+        input_path: input.display().to_string(),
+        subset,
+        router_path: "router.sqlite".to_string(),
+        stats,
+        shards,
+    }
+}
+
+fn shard_id_from_path(path: &Path) -> Option<usize> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("aarecords__"))
+        .and_then(|name| name.strip_suffix(".json.gz"))
+        .and_then(|value| value.parse::<usize>().ok())
 }
 
 fn build_index_from_corpus(
@@ -752,6 +1021,8 @@ fn build_index_from_corpus(
     );
 
     let started_at = Instant::now();
+    let mut last_count = 0usize;
+    let mut last_tick = started_at;
     let mut builder = crate::index::DocumentLexicalIndexBuilder::create(
         index_dir,
         crate::index::BuildDocumentLexicalIndexOptions {
@@ -766,12 +1037,18 @@ fn build_index_from_corpus(
         builder.add_document(&document)?;
         count += 1;
         if count % INDEX_PROGRESS_BATCH_SIZE == 0 {
+            let now = Instant::now();
+            let recent_rate =
+                (count - last_count) as f64 / now.duration_since(last_tick).as_secs_f64().max(1e-9);
             eprintln!(
-                "aa reindex progress: documents={} rate={:.0} docs/s elapsed={}",
+                "aa reindex progress: documents={} avg_rate={:.0} docs/s recent_rate={:.0} docs/s elapsed={}",
                 count,
                 count as f64 / started_at.elapsed().as_secs_f64().max(1e-9),
+                recent_rate,
                 format_elapsed(started_at.elapsed()),
             );
+            last_count = count;
+            last_tick = now;
         }
         Ok(())
     })?;
@@ -791,7 +1068,7 @@ fn resolve_document(corpus_path: &Path, selector: &DownloadSelector) -> Result<R
             crate::store::read_document(corpus_path, document_id)?
         }
         DownloadSelector::AaId(aa_id) => {
-            crate::store::read_document_by_source_record_id(corpus_path, SOURCE, aa_id)?
+            crate::store::read_document(corpus_path, &format!("{SOURCE}:{aa_id}"))?
         }
         DownloadSelector::Md5(value) => unique_exact_document(
             crate::store::read_documents_by_identifier(corpus_path, &["md5"], value)?,
@@ -1447,6 +1724,7 @@ fn compute_md5(path: &Path) -> Result<String> {
 fn default_job_count() -> usize {
     thread::available_parallelism()
         .map(|count| count.get())
+        .map(|count| count.min(DEFAULT_REFRESH_JOB_CAP))
         .unwrap_or(1)
 }
 
@@ -1475,20 +1753,40 @@ impl RefreshProgress {
         Self {
             started_at: Instant::now(),
             total_shards,
+            active_shards: AtomicUsize::new(0),
             completed_shards: AtomicUsize::new(0),
-            documents: AtomicUsize::new(0),
-            identifiers: AtomicUsize::new(0),
+            parsed_documents: AtomicUsize::new(0),
+            retained_documents: AtomicUsize::new(0),
+            filtered_out_documents: AtomicUsize::new(0),
+            retained_identifiers: AtomicUsize::new(0),
+            last_shard_completed_at: Mutex::new(None),
             finished: AtomicBool::new(false),
         }
     }
 
-    fn add_counts(&self, documents: usize, identifiers: usize) {
-        self.documents.fetch_add(documents, Ordering::Relaxed);
-        self.identifiers.fetch_add(identifiers, Ordering::Relaxed);
+    fn mark_shard_started(&self) {
+        self.active_shards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mark_document_parsed(&self) {
+        self.parsed_documents.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mark_document_filtered_out(&self) {
+        self.filtered_out_documents.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mark_documents_retained(&self, documents: usize, identifiers: usize) {
+        self.retained_documents
+            .fetch_add(documents, Ordering::Relaxed);
+        self.retained_identifiers
+            .fetch_add(identifiers, Ordering::Relaxed);
     }
 
     fn mark_shard_complete(&self) {
+        self.active_shards.fetch_sub(1, Ordering::Relaxed);
         self.completed_shards.fetch_add(1, Ordering::Relaxed);
+        *self.last_shard_completed_at.lock().unwrap() = Some(Instant::now());
     }
 
     fn finish(&self) {
@@ -1499,6 +1797,10 @@ impl RefreshProgress {
 impl RefreshProgressReporter {
     fn spawn(progress: Arc<RefreshProgress>) -> Self {
         let handle = thread::spawn(move || {
+            let mut last_tick = progress.started_at;
+            let mut last_parsed = 0usize;
+            let mut last_retained = 0usize;
+
             loop {
                 if progress.finished.load(Ordering::Relaxed) {
                     break;
@@ -1509,21 +1811,45 @@ impl RefreshProgressReporter {
                     break;
                 }
 
-                let documents = progress.documents.load(Ordering::Relaxed);
-                let identifiers = progress.identifiers.load(Ordering::Relaxed);
+                let parsed_documents = progress.parsed_documents.load(Ordering::Relaxed);
+                let retained_documents = progress.retained_documents.load(Ordering::Relaxed);
+                let filtered_out_documents =
+                    progress.filtered_out_documents.load(Ordering::Relaxed);
+                let retained_identifiers = progress.retained_identifiers.load(Ordering::Relaxed);
+                let active_shards = progress.active_shards.load(Ordering::Relaxed);
                 let completed_shards = progress.completed_shards.load(Ordering::Relaxed);
-                let elapsed = progress.started_at.elapsed();
-                let rate = documents as f64 / elapsed.as_secs_f64().max(1e-9);
+                let now = Instant::now();
+                let since_last_shard_complete = progress
+                    .last_shard_completed_at
+                    .lock()
+                    .unwrap()
+                    .map(|instant| format_elapsed(now.duration_since(instant)))
+                    .unwrap_or_else(|| "never".to_string());
+                let elapsed = now.duration_since(progress.started_at);
+                let delta = now.duration_since(last_tick).as_secs_f64().max(1e-9);
+                let parsed_recent_rate = (parsed_documents - last_parsed) as f64 / delta;
+                let retained_recent_rate = (retained_documents - last_retained) as f64 / delta;
 
                 eprintln!(
-                    "aa refresh progress: shards={}/{} docs={} ids={} rate={:.0} docs/s elapsed={}",
+                    "aa refresh progress: shards={}/{} active_shards={} parsed_docs={} retained_docs={} filtered_docs={} retained_ids={} avg_parse_rate={:.0} docs/s avg_retained_rate={:.0} docs/s recent_parse_rate={:.0} docs/s recent_retained_rate={:.0} docs/s since_last_shard_complete={} elapsed={}",
                     completed_shards,
                     progress.total_shards,
-                    documents,
-                    identifiers,
-                    rate,
+                    active_shards,
+                    parsed_documents,
+                    retained_documents,
+                    filtered_out_documents,
+                    retained_identifiers,
+                    parsed_documents as f64 / elapsed.as_secs_f64().max(1e-9),
+                    retained_documents as f64 / elapsed.as_secs_f64().max(1e-9),
+                    parsed_recent_rate,
+                    retained_recent_rate,
+                    since_last_shard_complete,
                     format_elapsed(elapsed),
                 );
+
+                last_tick = now;
+                last_parsed = parsed_documents;
+                last_retained = retained_documents;
             }
         });
 
@@ -1573,7 +1899,10 @@ mod tests {
         BibliographicMetadata, FormatMetadata, NormalizedDocument, NormalizedIdentifier,
         RankingHints, SourceProvenance,
     };
-    use crate::store::{CorpusMeta, CorpusWriter, prepare_document};
+    use crate::store::{
+        AaCorpusManifest, CorpusStats, ShardCorpusMeta, ShardCorpusWriter, ShardManifestEntry,
+        build_router, prepare_document,
+    };
 
     fn temp_root(name: &str) -> std::path::PathBuf {
         let nonce = SystemTime::now()
@@ -1617,15 +1946,17 @@ mod tests {
     }
 
     fn seed_document_store(root: &Path) {
-        let corpus_path =
-            crate::workspace::source_live_corpus_db_path(&root.join("corpus"), SOURCE);
-        let mut writer = CorpusWriter::create(
-            &corpus_path,
-            CorpusMeta {
+        let corpus_path = crate::workspace::source_live_corpus_dir(&root.join("corpus"), SOURCE);
+        let shard_path = crate::workspace::source_corpus_shard_db_path(&corpus_path, 0);
+        let mut writer = ShardCorpusWriter::create(
+            &shard_path,
+            ShardCorpusMeta {
                 source: SOURCE.to_string(),
                 refresh_id: "test".to_string(),
                 refreshed_at: "2026-03-21T00:00:00Z".to_string(),
                 input_path: "/tmp/input".to_string(),
+                input_shard_name: "aarecords__0.json.gz".to_string(),
+                shard_id: 0,
             },
         )
         .unwrap();
@@ -1677,7 +2008,36 @@ mod tests {
         };
 
         writer.insert(&prepare_document(document).unwrap()).unwrap();
-        writer.finish().unwrap();
+        let summary = writer.finish(1, 0).unwrap();
+        let manifest = AaCorpusManifest {
+            kind: "aa_corpus_manifest".to_string(),
+            layout: crate::store::AA_CORPUS_LAYOUT.to_string(),
+            schema_version: crate::store::AA_CORPUS_SCHEMA_VERSION,
+            source: SOURCE.to_string(),
+            refresh_id: "test".to_string(),
+            refreshed_at: "2026-03-21T00:00:00Z".to_string(),
+            input_path: "/tmp/input".to_string(),
+            subset: None,
+            router_path: "router.sqlite".to_string(),
+            stats: CorpusStats {
+                shard_count: 1,
+                parsed_document_count: 1,
+                document_count: 1,
+                filtered_out_document_count: 0,
+                identifier_count: summary.identifier_count,
+            },
+            shards: vec![ShardManifestEntry {
+                shard_id: summary.shard_id,
+                input_shard_name: summary.input_shard_name,
+                db_path: "shards/00000.sqlite".to_string(),
+                parsed_document_count: summary.parsed_document_count,
+                document_count: summary.document_count,
+                filtered_out_document_count: summary.filtered_out_document_count,
+                identifier_count: summary.identifier_count,
+            }],
+        };
+        crate::store::write_manifest(&corpus_path, &manifest).unwrap();
+        build_router(&corpus_path, &manifest).unwrap();
     }
 
     #[test]
@@ -1705,6 +2065,31 @@ mod tests {
     #[test]
     fn sanitizes_destination_filenames() {
         assert_eq!(sanitize_file_name("bad:/name?.pdf"), "bad_name_.pdf");
+    }
+
+    #[test]
+    fn normalizes_language_subset_filters() {
+        let subset = super::subset_from_language_filters(&[
+            "FR".to_string(),
+            "en,fr".to_string(),
+            " pt-BR ".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(subset.languages_any, vec!["en", "fr", "pt-br"]);
+        assert!(!subset.include_unknown_language);
+    }
+
+    #[test]
+    fn extracts_shard_id_from_standard_file_name() {
+        assert_eq!(
+            super::shard_id_from_path(Path::new("aarecords__42.json.gz")),
+            Some(42)
+        );
+        assert_eq!(
+            super::shard_id_from_path(Path::new("odd-name.json.gz")),
+            None
+        );
     }
 
     #[test]

@@ -46,9 +46,29 @@ fn print_text(report: &StatusReport) {
             println!("aa.ready: true");
             println!("aa.refresh_id: {}", aa.refresh_id);
             println!("aa.refreshed_at: {}", aa.refreshed_at);
+            match aa.subset.as_ref() {
+                Some(subset) if subset.is_active() => {
+                    println!(
+                        "aa.subset.languages_any: {}",
+                        subset.languages_any.join(", ")
+                    );
+                    println!(
+                        "aa.subset.include_unknown_language: {}",
+                        subset.include_unknown_language
+                    );
+                }
+                _ => println!("aa.subset: full"),
+            }
             println!("aa.corpus_path: {}", aa.corpus_path);
             println!("aa.index_path: {}", aa.index_path);
+            println!("aa.index_built: {}", aa.index_built);
+            println!("aa.shard_count: {}", aa.shard_count);
+            println!("aa.parsed_document_count: {}", aa.parsed_document_count);
             println!("aa.document_count: {}", aa.document_count);
+            println!(
+                "aa.filtered_out_document_count: {}",
+                aa.filtered_out_document_count
+            );
             println!("aa.identifier_count: {}", aa.identifier_count);
         }
         None => println!("aa.ready: false"),

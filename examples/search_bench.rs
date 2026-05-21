@@ -19,6 +19,13 @@ struct Args {
     )]
     index_path: Option<PathBuf>,
 
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Corpus directory override for exact queries (defaults to the live AA corpus from config)"
+    )]
+    corpus_path: Option<PathBuf>,
+
     #[arg(long, value_name = "PATH")]
     queries: PathBuf,
 
@@ -140,6 +147,7 @@ struct LatencyStats {
 
 struct SearchTarget {
     index_dir: PathBuf,
+    corpus_path: PathBuf,
     label: String,
 }
 
@@ -171,7 +179,7 @@ fn main() -> Result<()> {
         bail!("unsupported query corpus version: {}", corpus.version);
     }
 
-    let target = open_target(args.index_path.clone())?;
+    let target = open_target(args.index_path.clone(), args.corpus_path.clone())?;
 
     let mut case_reports = Vec::with_capacity(corpus.cases.len());
     let mut all_latencies = Vec::new();
@@ -299,25 +307,38 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_target(index_path: Option<PathBuf>) -> Result<SearchTarget> {
-    let index_dir = if let Some(index_path) = index_path {
-        index_path
-    } else {
-        let config = arcana::config::resolve()?;
+fn open_target(index_path: Option<PathBuf>, corpus_path: Option<PathBuf>) -> Result<SearchTarget> {
+    let config = arcana::config::resolve()?;
+    let index_dir = index_path.unwrap_or_else(|| {
         arcana::workspace::source_live_index_dir(
             &config.index_store_path(),
             "aa",
             "tantivy",
             "document_lexical",
         )
-    };
+    });
     if !index_dir.exists() {
         bail!("index directory does not exist: {}", index_dir.display());
     }
 
-    let label = format!("index={}", compact_tilde_path(&index_dir));
+    let corpus_path = corpus_path.unwrap_or_else(|| {
+        arcana::workspace::source_live_corpus_dir(&config.corpus_store_path(), "aa")
+    });
+    if !corpus_path.exists() {
+        bail!("corpus directory does not exist: {}", corpus_path.display());
+    }
 
-    Ok(SearchTarget { index_dir, label })
+    let label = format!(
+        "index={} corpus={}",
+        compact_tilde_path(&index_dir),
+        compact_tilde_path(&corpus_path)
+    );
+
+    Ok(SearchTarget {
+        index_dir,
+        corpus_path,
+        label,
+    })
 }
 
 fn execute_case(
@@ -330,8 +351,76 @@ fn execute_case(
             arcana::index::search_document_lexical_index(&target.index_dir, query, filters)
         }
         SearchSelection::Exact { kinds, value, .. } => {
-            arcana::index::search_document_lexical_exact(&target.index_dir, kinds, value, filters)
+            let mut documents =
+                arcana::store::read_documents_by_identifier(&target.corpus_path, kinds, value)?;
+            documents.retain(|document| matches_filters(document, filters));
+            documents.sort_by(|left, right| {
+                source_rank(right)
+                    .cmp(&source_rank(left))
+                    .then_with(|| left.document_id.cmp(&right.document_id))
+            });
+            Ok(documents
+                .into_iter()
+                .take(filters.limit)
+                .map(search_result_from_document)
+                .collect())
         }
+    }
+}
+
+fn matches_filters(document: &arcana::corpus::NormalizedDocument, filters: &SearchFilters) -> bool {
+    if let Some(language) = &filters.language {
+        let language = language.to_ascii_lowercase();
+        if !document
+            .bibliographic
+            .language_codes
+            .iter()
+            .any(|code| code == &language)
+        {
+            return false;
+        }
+    }
+
+    if let Some(extension) = &filters.extension
+        && document.format.extension.as_deref() != Some(extension.as_str())
+    {
+        return false;
+    }
+
+    if let Some(year) = filters.year
+        && document.bibliographic.year != Some(year)
+    {
+        return false;
+    }
+
+    true
+}
+
+fn source_rank(document: &arcana::corpus::NormalizedDocument) -> i64 {
+    document
+        .ranking_hints
+        .as_ref()
+        .and_then(|hints| hints.source_rank)
+        .unwrap_or(i64::MIN)
+}
+
+fn search_result_from_document(document: arcana::corpus::NormalizedDocument) -> SearchResult {
+    SearchResult {
+        document_id: document.document_id,
+        aa_id: document.source.record_id,
+        title: document.bibliographic.title,
+        author: document.bibliographic.authors_display,
+        year: document.bibliographic.year,
+        language: document.bibliographic.language_codes.first().cloned(),
+        extension: document.format.extension,
+        publisher: document.bibliographic.publisher_or_venue,
+        primary_source: document.source.primary_source,
+        score_base_rank: document
+            .ranking_hints
+            .as_ref()
+            .and_then(|hints| hints.source_rank),
+        local_path: None,
+        bm25_score: None,
     }
 }
 

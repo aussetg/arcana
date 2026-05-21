@@ -57,13 +57,14 @@ cargo run --release --example search_bench -- \
 Useful flags:
 
 - `--index-path <PATH>` — run against a specific Tantivy index directory instead of the live AA index from config
+- `--corpus-path <PATH>` — run exact `isbn:` / `doi:` / `md5:` cases against a specific corpus directory instead of the live AA corpus from config
 - `--repeats N` — timed repetitions per case, default `5`
 - `--warmup N` — untimed warmup runs per case, default `1`
 - `--hit-ks 1,3,5,10` — hit@k checkpoints to score
 - `--json` — emit machine-readable JSON output
 - `--fail-on-miss` — exit non-zero if any quality case misses the largest configured hit@k
 
-The runner resolves the target index once and executes all cases in-process. That makes it suitable for ranking iterations without polluting the numbers with per-query CLI startup overhead.
+The runner resolves the target index once and executes all cases in-process. Keyword cases run against Tantivy. Exact `isbn:` / `doi:` / `md5:` cases now follow the live CLI path and use the corpus directly.
 
 By default it uses the live AA index path from config:
 
@@ -72,6 +73,8 @@ By default it uses the live AA index path from config:
 ```
 
 or you can pin an explicit directory with `--index-path /path/to/index`.
+
+If you also pin an explicit index from a non-live workspace, pass the matching corpus with `--corpus-path /path/to/corpus` so exact cases and keyword cases target the same build.
 
 ## Tiny reproducible fixture benchmark
 
@@ -96,7 +99,41 @@ Use the fixture benchmark as a regression check, not as the final evidence for a
 For full-source measurement of the current single-live pipeline, see:
 
 - `bench/MEASURE_AA.md`
+- `bench/canary_live_aa.sh`
 - `bench/measure_live_aa.sh`
+
+That measurement flow now also records best-effort block-device I/O snapshots, so you can track how much raw read/write traffic a refresh and reindex cause on the source SSD and the Arcana state SSD.
+
+For safer exploratory runs, use `bench/canary_live_aa.sh`. It wraps the same workflow with conservative defaults for:
+
+- shard count
+- language subset
+- refresh job count
+- Tantivy writer thread count and memory budget
+- elapsed-time cutoff
+- state-device write-budget cutoff
+- skipping the extra standalone reindex pass unless you opt in
+- an isolated scratch state/config path so your normal live state does not get clobbered
+
+On btrfs, you can also ask the canary runner to mark the scratch `corpora/` and `indexes/` dirs NOCOW:
+
+```sh
+ARCANA_CANARY_USE_NOCOW=1 bench/canary_live_aa.sh /path/to/aarecords-directory
+```
+
+That is now the default behavior in `auto` mode on btrfs, and the canary scratch state is deleted after the run unless you set `ARCANA_CANARY_KEEP_STATE=1`.
+
+To measure corpus writes and index writes separately, make the refresh corpus-only and enable the guarded reindex phase:
+
+```sh
+ARCANA_CANARY_REFRESH_NO_INDEX=1 \
+ARCANA_CANARY_RUN_REINDEX=1 \
+ARCANA_CANARY_MAX_STATE_WRITTEN_GIB=40 \
+ARCANA_CANARY_REINDEX_MAX_STATE_WRITTEN_GIB=18 \
+bench/canary_live_aa.sh /path/to/aarecords-directory
+```
+
+`refresh --no-index` removes any stale live index. Exact lookups still use the corpus; keyword search needs the following `reindex`.
 
 ## Suggested workflow
 

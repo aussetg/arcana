@@ -27,8 +27,7 @@ fn run_inner(args: DocArgs, json: bool) -> Result<()> {
     }
 
     let config = crate::config::resolve()?;
-    let corpus_path =
-        crate::workspace::source_live_corpus_db_path(&config.corpus_store_path(), SOURCE);
+    let corpus_path = crate::workspace::source_live_corpus_dir(&config.corpus_store_path(), SOURCE);
     let document = crate::store::read_document(&corpus_path, document_id)?
         .ok_or_else(|| anyhow::anyhow!("document not found: {document_id}"))?;
 

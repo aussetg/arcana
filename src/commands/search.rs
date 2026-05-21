@@ -64,8 +64,7 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     };
 
     let config = crate::config::resolve()?;
-    let corpus_path =
-        crate::workspace::source_live_corpus_db_path(&config.corpus_store_path(), SOURCE);
+    let corpus_path = crate::workspace::source_live_corpus_dir(&config.corpus_store_path(), SOURCE);
     let index_dir = crate::workspace::source_live_index_dir(
         &config.index_store_path(),
         SOURCE,
@@ -96,13 +95,11 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     };
 
     let documents = if args.show_doc {
-        let mut documents = Vec::with_capacity(results.len());
-        for result in &results {
-            let document = crate::store::read_document(&corpus_path, &result.document_id)?
-                .ok_or_else(|| anyhow::anyhow!("document not found: {}", result.document_id))?;
-            documents.push(document);
-        }
-        Some(documents)
+        let document_ids = results
+            .iter()
+            .map(|result| result.document_id.clone())
+            .collect::<Vec<_>>();
+        Some(crate::store::read_documents(&corpus_path, &document_ids)?)
     } else {
         None
     };

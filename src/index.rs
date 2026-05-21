@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::thread;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tantivy::collector::TopDocs;
 use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
 use tantivy::schema::{FAST, INDEXED, STORED, STRING, Schema, SchemaBuilder, TEXT, Value};
@@ -50,13 +50,6 @@ pub struct DocumentLexicalFields {
     pub primary_source: tantivy::schema::Field,
     pub document_kind_hint: tantivy::schema::Field,
     pub source_rank: tantivy::schema::Field,
-    pub isbn10: tantivy::schema::Field,
-    pub isbn13: tantivy::schema::Field,
-    pub doi: tantivy::schema::Field,
-    pub md5: tantivy::schema::Field,
-    pub oclc: tantivy::schema::Field,
-    pub ol: tantivy::schema::Field,
-    pub zlib: tantivy::schema::Field,
 }
 
 #[derive(Debug, Clone)]
@@ -88,14 +81,6 @@ pub fn document_lexical_schema() -> DocumentLexicalSchema {
     let document_kind_hint = builder.add_text_field("document_kind_hint", STRING | STORED);
     let source_rank = builder.add_i64_field("source_rank", INDEXED | FAST | STORED);
 
-    let isbn10 = builder.add_text_field("isbn10", STRING);
-    let isbn13 = builder.add_text_field("isbn13", STRING);
-    let doi = builder.add_text_field("doi", STRING);
-    let md5 = builder.add_text_field("md5", STRING);
-    let oclc = builder.add_text_field("oclc", STRING);
-    let ol = builder.add_text_field("ol", STRING);
-    let zlib = builder.add_text_field("zlib", STRING);
-
     let schema = builder.build();
 
     DocumentLexicalSchema {
@@ -118,13 +103,6 @@ pub fn document_lexical_schema() -> DocumentLexicalSchema {
             primary_source,
             document_kind_hint,
             source_rank,
-            isbn10,
-            isbn13,
-            doi,
-            md5,
-            oclc,
-            ol,
-            zlib,
         },
     }
 }
@@ -192,52 +170,6 @@ pub fn search_document_lexical_index(
     let query = query_parser.parse_query(raw_query)?;
 
     collect_search_results(&schema.fields, &reader, Box::new(query), filters)
-}
-
-pub fn search_document_lexical_exact(
-    index_dir: &Path,
-    kinds: &[&str],
-    value: &str,
-    filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("exact lookup value is empty");
-    }
-
-    let schema = document_lexical_schema();
-    let index = Index::open_in_dir(index_dir)
-        .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
-    let reader = index.reader()?;
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-
-    for kind in kinds {
-        let Some(normalized) = crate::corpus::normalize_identifier_value(kind, value) else {
-            continue;
-        };
-        let Some(field) = exact_field_for_kind(&schema.fields, kind) else {
-            continue;
-        };
-        let term = Term::from_field_text(field, &normalized);
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                term,
-                tantivy::schema::IndexRecordOption::Basic,
-            )),
-        ));
-    }
-
-    if clauses.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    collect_search_results(
-        &schema.fields,
-        &reader,
-        Box::new(BooleanQuery::new(clauses)),
-        filters,
-    )
 }
 
 fn collect_search_results(
@@ -343,22 +275,6 @@ fn search_result_from_doc(
     })
 }
 
-fn exact_field_for_kind(
-    fields: &DocumentLexicalFields,
-    kind: &str,
-) -> Option<tantivy::schema::Field> {
-    match kind {
-        "isbn10" => Some(fields.isbn10),
-        "isbn13" => Some(fields.isbn13),
-        "doi" => Some(fields.doi),
-        "md5" => Some(fields.md5),
-        "oclc" => Some(fields.oclc),
-        "ol" => Some(fields.ol),
-        "zlib" => Some(fields.zlib),
-        _ => None,
-    }
-}
-
 fn first_text(document: &TantivyDocument, field: tantivy::schema::Field) -> Option<String> {
     document
         .get_first(field)
@@ -445,24 +361,6 @@ fn to_tantivy_document(
     {
         tantivy_doc.add_i64(fields.source_rank, source_rank);
     }
-
-    for identifier in &document.identifiers {
-        let field = match identifier.kind.as_str() {
-            "isbn10" => Some(fields.isbn10),
-            "isbn13" => Some(fields.isbn13),
-            "doi" => Some(fields.doi),
-            "md5" => Some(fields.md5),
-            "oclc" => Some(fields.oclc),
-            "ol" => Some(fields.ol),
-            "zlib" => Some(fields.zlib),
-            _ => None,
-        };
-
-        if let Some(field) = field {
-            tantivy_doc.add_text(field, &identifier.normalized_value);
-        }
-    }
-
     tantivy_doc
 }
 

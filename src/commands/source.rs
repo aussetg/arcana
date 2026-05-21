@@ -44,8 +44,22 @@ pub struct AaRefreshArgs {
     #[arg(long)]
     max_records: Option<usize>,
 
+    #[arg(
+        long,
+        value_name = "CODE",
+        value_delimiter = ',',
+        help = "Retain only documents whose language_codes contain CODE; repeatable"
+    )]
+    language: Vec<String>,
+
     #[arg(long, value_name = "N")]
     jobs: Option<usize>,
+
+    #[arg(
+        long,
+        help = "Build and publish only the SQLite corpus; remove any live AA index"
+    )]
+    no_index: bool,
 
     #[arg(long, value_name = "N")]
     writer_threads: Option<usize>,
@@ -166,13 +180,16 @@ fn run_aa_refresh(args: AaRefreshArgs) -> Result<()> {
     let json = args.json;
     crate::output::error::run_json("source aa refresh", json, || {
         let config = crate::config::resolve()?;
+        let subset = crate::source::aa::subset_from_language_filters(&args.language)?;
         let report = crate::source::aa::execute_refresh(
             &config,
             &crate::source::aa::RefreshOptions {
                 input: args.input.clone(),
                 max_shards: args.max_shards,
                 max_records: args.max_records,
+                subset,
                 jobs: args.jobs,
+                build_index: !args.no_index,
                 writer_threads: args.writer_threads,
                 writer_memory_mb: args.writer_memory_mb,
             },

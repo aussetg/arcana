@@ -27,18 +27,34 @@ pub fn source_lock_path(state_path: &Path, source: &str) -> PathBuf {
     source_state_dir(state_path, source).join("lock")
 }
 
-pub fn source_live_corpus_db_path(corpus_store_path: &Path, source: &str) -> PathBuf {
-    corpus_store_path.join(source).join("corpus.sqlite")
+pub fn source_live_corpus_dir(corpus_store_path: &Path, source: &str) -> PathBuf {
+    corpus_store_path.join(source).join("corpus")
 }
 
-pub fn source_staging_corpus_db_path(
+pub fn source_staging_corpus_dir(
     corpus_store_path: &Path,
     source: &str,
     refresh_id: &str,
 ) -> PathBuf {
     corpus_store_path
         .join(source)
-        .join(format!(".corpus.sqlite.staging-{refresh_id}"))
+        .join(format!(".corpus.staging-{refresh_id}"))
+}
+
+pub fn source_corpus_manifest_path(corpus_dir: &Path) -> PathBuf {
+    corpus_dir.join("manifest.yaml")
+}
+
+pub fn source_corpus_router_path(corpus_dir: &Path) -> PathBuf {
+    corpus_dir.join("router.sqlite")
+}
+
+pub fn source_corpus_shards_dir(corpus_dir: &Path) -> PathBuf {
+    corpus_dir.join("shards")
+}
+
+pub fn source_corpus_shard_db_path(corpus_dir: &Path, shard_id: usize) -> PathBuf {
+    source_corpus_shards_dir(corpus_dir).join(format!("{shard_id:05}.sqlite"))
 }
 
 pub fn source_live_index_dir(
