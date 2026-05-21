@@ -7,6 +7,7 @@ It measures:
 - full `source aa refresh`
 - live SQLite corpus size
 - live Tantivy index size
+- corpus payload codec profile indirectly through SQLite `dbstat` and corpus profile output
 - `source aa reindex`
 - search benchmark results on the live index
 - best-effort block-device I/O deltas for the AA input device and Arcana state device
@@ -151,6 +152,24 @@ target/release/arcana source aa show --json | tee show.json
 
 cargo run --release --example search_bench -- --queries bench/search_queries.json --json \
   | tee search_bench.json
+```
+
+For payload codec experiments, use `payload_codec_bench` before running a corpus canary. It streams records and writes only a small JSON report, so it is much safer than a rebuild:
+
+```sh
+cargo run --release --example payload_codec_bench -- \
+  --input /path/to/aarecords \
+  --max-shards 4 \
+  --language en,fr \
+  --train-docs 20000 \
+  --train-raw-mib 32 \
+  --test-docs 50000 \
+  --levels 3,6,9 \
+  --dict-sizes 65536,262144 \
+  --decode-docs 5000 \
+  --max-seconds 600 \
+  --json \
+  | tee payload_codec_bench.json
 ```
 
 ## What to record

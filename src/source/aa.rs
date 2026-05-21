@@ -21,8 +21,9 @@ use crate::config::ResolvedConfig;
 use crate::corpus::NormalizedDocument;
 use crate::output::report::REPORT_VERSION;
 use crate::store::{
-    AaCorpusManifest, AaSubsetSpec, CorpusStats, ShardCorpusMeta, ShardCorpusWriter,
-    ShardManifestEntry, build_router, prepare_document,
+    AaCorpusManifest, AaSubsetSpec, CorpusStats, PayloadCodec, PayloadCodecManifest,
+    PayloadEncoder, ShardCorpusMeta, ShardCorpusWriter, ShardManifestEntry, build_router,
+    prepare_document_with_encoder,
 };
 
 const SOURCE: &str = "aa";
@@ -40,6 +41,10 @@ const REFRESH_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 const PREPARED_BATCH_SIZE: usize = 128;
 const DEFAULT_REFRESH_JOB_CAP: usize = 6;
 const INDEX_PROGRESS_BATCH_SIZE: usize = 100_000;
+const PAYLOAD_DICTIONARY_PATH: &str = "payload.zdict";
+const PAYLOAD_DICTIONARY_SIZE_BYTES: usize = 256 * 1024;
+const PAYLOAD_DICTIONARY_TRAIN_MAX_DOCUMENTS: usize = 20_000;
+const PAYLOAD_DICTIONARY_TRAIN_MAX_RAW_CBOR_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RefreshOptions {
@@ -286,6 +291,7 @@ struct ShardProducerConfig {
     max_records: Option<usize>,
     record_budget: Option<Arc<AtomicUsize>>,
     subset: Option<AaSubsetSpec>,
+    payload_codec: PayloadCodec,
 }
 
 #[derive(Debug, Clone)]
@@ -753,6 +759,8 @@ fn build_sharded_corpus(
         bail!("no input shards found under {}", input.display());
     }
 
+    let payload_codec = build_payload_codec(corpus_path, &shards, options.subset.as_ref())?;
+
     fs::create_dir_all(crate::workspace::source_corpus_shards_dir(corpus_path))
         .with_context(|| format!("failed to create {}", corpus_path.display()))?;
 
@@ -781,6 +789,7 @@ fn build_sharded_corpus(
         max_records: options.max_records,
         record_budget,
         subset: options.subset.clone(),
+        payload_codec,
     });
 
     let result = (|| -> Result<CorpusStats> {
@@ -812,6 +821,7 @@ fn build_sharded_corpus(
             refresh_id,
             refreshed_at,
             options.subset.clone(),
+            shard_config.payload_codec.manifest().clone(),
             &summaries,
         );
         crate::store::write_manifest(corpus_path, &manifest)?;
@@ -863,6 +873,7 @@ fn refresh_shard_to_sqlite(
     )?;
 
     let mut batch = Vec::with_capacity(PREPARED_BATCH_SIZE);
+    let mut payload_encoder = PayloadEncoder::new(&config.payload_codec)?;
     let mut parsed_document_count = 0usize;
     let mut filtered_out_document_count = 0usize;
 
@@ -894,7 +905,10 @@ fn refresh_shard_to_sqlite(
             return Ok(continue_after_record);
         }
 
-        batch.push(prepare_document(document)?);
+        batch.push(prepare_document_with_encoder(
+            document,
+            &mut payload_encoder,
+        )?);
         if batch.len() >= PREPARED_BATCH_SIZE {
             flush_prepared_batch(&mut writer, &mut batch, progress)?;
         }
@@ -950,11 +964,97 @@ fn flush_prepared_batch(
     Ok(())
 }
 
+fn build_payload_codec(
+    corpus_path: &Path,
+    shards: &[PathBuf],
+    subset: Option<&AaSubsetSpec>,
+) -> Result<PayloadCodec> {
+    let started_at = Instant::now();
+    let mut samples = Vec::with_capacity(PAYLOAD_DICTIONARY_TRAIN_MAX_DOCUMENTS);
+    let mut raw_cbor_bytes = 0u64;
+    let mut scanned = 0usize;
+    let mut matched = 0usize;
+
+    'shards: for shard in shards {
+        crate::extract::stream_records(shard, |record| {
+            scanned += 1;
+            let document = NormalizedDocument::from_aa_record(record);
+            if subset.is_some_and(|subset| !subset.matches(&document)) {
+                return Ok(true);
+            }
+            matched += 1;
+
+            let cbor = crate::store::encode_document_cbor(&document)?;
+            if raw_cbor_bytes + cbor.len() as u64 > PAYLOAD_DICTIONARY_TRAIN_MAX_RAW_CBOR_BYTES
+                && !samples.is_empty()
+            {
+                return Ok(false);
+            }
+            raw_cbor_bytes += cbor.len() as u64;
+            samples.push(cbor);
+
+            Ok(samples.len() < PAYLOAD_DICTIONARY_TRAIN_MAX_DOCUMENTS
+                && raw_cbor_bytes < PAYLOAD_DICTIONARY_TRAIN_MAX_RAW_CBOR_BYTES)
+        })?;
+
+        if samples.len() >= PAYLOAD_DICTIONARY_TRAIN_MAX_DOCUMENTS
+            || raw_cbor_bytes >= PAYLOAD_DICTIONARY_TRAIN_MAX_RAW_CBOR_BYTES
+        {
+            break 'shards;
+        }
+    }
+
+    if samples.len() < 8 {
+        eprintln!(
+            "aa refresh payload dictionary: only {} training sample(s); using plain zstd",
+            samples.len()
+        );
+        return PayloadCodec::plain_zstd(crate::store::DEFAULT_PAYLOAD_ZSTD_LEVEL);
+    }
+
+    eprintln!(
+        "aa refresh payload dictionary: training samples={} raw_cbor={} scanned={} matched={}",
+        samples.len(),
+        crate::fsutil::human_size(raw_cbor_bytes),
+        scanned,
+        matched,
+    );
+
+    match zstd::dict::from_samples(&samples, PAYLOAD_DICTIONARY_SIZE_BYTES) {
+        Ok(dictionary) => {
+            fs::create_dir_all(corpus_path)
+                .with_context(|| format!("failed to create {}", corpus_path.display()))?;
+            let dictionary_path = corpus_path.join(PAYLOAD_DICTIONARY_PATH);
+            fs::write(&dictionary_path, &dictionary)
+                .with_context(|| format!("failed to write {}", dictionary_path.display()))?;
+            eprintln!(
+                "aa refresh payload dictionary: wrote {} ({} from {} raw CBOR sample bytes) in {}",
+                dictionary_path.display(),
+                crate::fsutil::human_size(dictionary.len() as u64),
+                crate::fsutil::human_size(raw_cbor_bytes),
+                format_elapsed(started_at.elapsed()),
+            );
+            PayloadCodec::zstd_dictionary(
+                crate::store::DEFAULT_PAYLOAD_ZSTD_LEVEL,
+                PAYLOAD_DICTIONARY_PATH,
+                dictionary,
+                samples.len(),
+                raw_cbor_bytes,
+            )
+        }
+        Err(error) => {
+            eprintln!("aa refresh payload dictionary: training failed ({error}); using plain zstd");
+            PayloadCodec::plain_zstd(crate::store::DEFAULT_PAYLOAD_ZSTD_LEVEL)
+        }
+    }
+}
+
 fn build_corpus_manifest(
     input: &Path,
     refresh_id: &str,
     refreshed_at: &str,
     subset: Option<AaSubsetSpec>,
+    payload_codec: PayloadCodecManifest,
     summaries: &[ShardRefreshSummary],
 ) -> AaCorpusManifest {
     let mut stats = CorpusStats::default();
@@ -988,6 +1088,7 @@ fn build_corpus_manifest(
         refreshed_at: refreshed_at.to_string(),
         input_path: input.display().to_string(),
         subset,
+        payload_codec,
         router_path: "router.sqlite".to_string(),
         stats,
         shards,
@@ -1900,8 +2001,8 @@ mod tests {
         RankingHints, SourceProvenance,
     };
     use crate::store::{
-        AaCorpusManifest, CorpusStats, ShardCorpusMeta, ShardCorpusWriter, ShardManifestEntry,
-        build_router, prepare_document,
+        AaCorpusManifest, CorpusStats, PayloadCodecManifest, ShardCorpusMeta, ShardCorpusWriter,
+        ShardManifestEntry, build_router, prepare_document,
     };
 
     fn temp_root(name: &str) -> std::path::PathBuf {
@@ -2018,6 +2119,9 @@ mod tests {
             refreshed_at: "2026-03-21T00:00:00Z".to_string(),
             input_path: "/tmp/input".to_string(),
             subset: None,
+            payload_codec: PayloadCodecManifest::plain_zstd(
+                crate::store::DEFAULT_PAYLOAD_ZSTD_LEVEL,
+            ),
             router_path: "router.sqlite".to_string(),
             stats: CorpusStats {
                 shard_count: 1,

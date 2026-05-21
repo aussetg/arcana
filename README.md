@@ -133,7 +133,7 @@ For AA, the live corpus now contains:
 - one SQLite DB per AA input shard under `shards/`
 
 Exact identifier lookup still works, but it now fans out across shard-local SQLite DBs instead of depending on one giant monolithic corpus database.
-Each shard keeps document rows payload-first, assigns a shard-local integer `doc_seq`, and uses that compact key in shard-local identifier tables/indexes. Tantivy does not duplicate exact ISBN/DOI/MD5 fields.
+Each shard keeps document rows payload-first, assigns a shard-local integer `doc_seq`, and uses that compact key in shard-local identifier tables/indexes. Payloads are CBOR-encoded normalized documents compressed with zstd; AA refresh trains and stores a small `payload.zdict` when enough samples are available. Tantivy does not duplicate exact ISBN/DOI/MD5 fields.
 
 ## Configuration
 

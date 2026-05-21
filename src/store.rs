@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -10,16 +11,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::corpus::{NormalizedDocument, normalize_identifier_value};
 
-pub const AA_CORPUS_LAYOUT: &str = "sharded_sqlite_v2";
-pub const AA_CORPUS_SCHEMA_VERSION: u32 = 2;
+pub const AA_CORPUS_LAYOUT: &str = "sharded_sqlite_v3";
+pub const AA_CORPUS_SCHEMA_VERSION: u32 = 3;
+pub const DEFAULT_PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
-const PAYLOAD_COMPRESSION_LEVEL: i32 = 3;
 const SQLITE_BULK_PAGE_SIZE_BYTES: usize = 32 * 1024;
 const SQLITE_BULK_CACHE_SIZE_KIB: i32 = -262_144;
 const SQLITE_BULK_MMAP_SIZE_BYTES: usize = 1_073_741_824;
 const SQLITE_READ_CACHE_SIZE_KIB: i32 = -65_536;
 const SQLITE_READ_MMAP_SIZE_BYTES: usize = 1_073_741_824;
 const SQLITE_BULK_COMMIT_EVERY_DOCUMENTS: usize = 10_000;
+const MAX_DECOMPRESSED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum SqliteJournalMode {
@@ -114,6 +116,7 @@ pub struct AaCorpusManifest {
     pub input_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subset: Option<AaSubsetSpec>,
+    pub payload_codec: PayloadCodecManifest,
     pub router_path: String,
     pub stats: CorpusStats,
     pub shards: Vec<ShardManifestEntry>,
@@ -222,8 +225,200 @@ impl AaCorpusManifest {
         {
             bail!("corpus manifest violates parsed=document+filtered");
         }
+        self.payload_codec.validate()?;
 
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadCodecManifest {
+    pub kind: String,
+    pub zstd_level: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dictionary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dictionary_size_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_document_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_raw_cbor_bytes: Option<u64>,
+}
+
+impl PayloadCodecManifest {
+    pub fn plain_zstd(level: i32) -> Self {
+        Self {
+            kind: "zstd_cbor".to_string(),
+            zstd_level: level,
+            dictionary_path: None,
+            dictionary_size_bytes: None,
+            train_document_count: None,
+            train_raw_cbor_bytes: None,
+        }
+    }
+
+    pub fn zstd_dictionary(
+        level: i32,
+        dictionary_path: impl Into<String>,
+        dictionary_size_bytes: usize,
+        train_document_count: usize,
+        train_raw_cbor_bytes: u64,
+    ) -> Self {
+        Self {
+            kind: "zstd_cbor_dictionary".to_string(),
+            zstd_level: level,
+            dictionary_path: Some(dictionary_path.into()),
+            dictionary_size_bytes: Some(dictionary_size_bytes),
+            train_document_count: Some(train_document_count),
+            train_raw_cbor_bytes: Some(train_raw_cbor_bytes),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.zstd_level <= 0 {
+            bail!("payload codec zstd_level must be positive");
+        }
+        match self.kind.as_str() {
+            "zstd_cbor" => {
+                if self.dictionary_path.is_some() || self.dictionary_size_bytes.is_some() {
+                    bail!("plain zstd_cbor payload codec must not declare a dictionary");
+                }
+            }
+            "zstd_cbor_dictionary" => {
+                let Some(path) = self.dictionary_path.as_ref() else {
+                    bail!("dictionary payload codec is missing dictionary_path");
+                };
+                if path.trim().is_empty() {
+                    bail!("dictionary payload codec has an empty dictionary_path");
+                }
+                let Some(size) = self.dictionary_size_bytes else {
+                    bail!("dictionary payload codec is missing dictionary_size_bytes");
+                };
+                if size == 0 {
+                    bail!("dictionary payload codec dictionary_size_bytes must be positive");
+                }
+            }
+            other => bail!("unsupported payload codec kind {:?}", other),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PayloadCodec {
+    manifest: PayloadCodecManifest,
+    dictionary: Arc<[u8]>,
+}
+
+impl PayloadCodec {
+    pub fn plain_zstd(level: i32) -> Result<Self> {
+        let manifest = PayloadCodecManifest::plain_zstd(level);
+        manifest.validate()?;
+        Ok(Self {
+            manifest,
+            dictionary: Arc::from([]),
+        })
+    }
+
+    pub fn zstd_dictionary(
+        level: i32,
+        dictionary_path: impl Into<String>,
+        dictionary: Vec<u8>,
+        train_document_count: usize,
+        train_raw_cbor_bytes: u64,
+    ) -> Result<Self> {
+        let manifest = PayloadCodecManifest::zstd_dictionary(
+            level,
+            dictionary_path,
+            dictionary.len(),
+            train_document_count,
+            train_raw_cbor_bytes,
+        );
+        manifest.validate()?;
+        Ok(Self {
+            manifest,
+            dictionary: Arc::from(dictionary),
+        })
+    }
+
+    pub fn from_manifest(root: &Path, manifest: &PayloadCodecManifest) -> Result<Self> {
+        manifest.validate()?;
+        let dictionary = if let Some(dictionary_path) = manifest.dictionary_path.as_ref() {
+            let path = root.join(dictionary_path);
+            let bytes = fs::read(&path)
+                .with_context(|| format!("failed to read payload dictionary {}", path.display()))?;
+            if let Some(expected) = manifest.dictionary_size_bytes
+                && bytes.len() != expected
+            {
+                bail!(
+                    "payload dictionary size mismatch for {}: manifest={} actual={}",
+                    path.display(),
+                    expected,
+                    bytes.len()
+                );
+            }
+            Arc::from(bytes)
+        } else {
+            Arc::from([])
+        };
+        Ok(Self {
+            manifest: manifest.clone(),
+            dictionary,
+        })
+    }
+
+    pub fn manifest(&self) -> &PayloadCodecManifest {
+        &self.manifest
+    }
+
+    pub fn dictionary(&self) -> &[u8] {
+        &self.dictionary
+    }
+
+    fn zstd_level(&self) -> i32 {
+        self.manifest.zstd_level
+    }
+}
+
+pub struct PayloadEncoder {
+    compressor: zstd::bulk::Compressor<'static>,
+}
+
+impl PayloadEncoder {
+    pub fn new(codec: &PayloadCodec) -> Result<Self> {
+        Ok(Self {
+            compressor: zstd::bulk::Compressor::with_dictionary(
+                codec.zstd_level(),
+                codec.dictionary(),
+            )?,
+        })
+    }
+
+    pub fn encode_document(&mut self, document: &NormalizedDocument) -> Result<Vec<u8>> {
+        let cbor = encode_document_cbor(document)?;
+        self.compressor
+            .compress(&cbor)
+            .context("failed to compress corpus document")
+    }
+}
+
+pub struct PayloadDecoder {
+    decompressor: zstd::bulk::Decompressor<'static>,
+}
+
+impl PayloadDecoder {
+    pub fn new(codec: &PayloadCodec) -> Result<Self> {
+        Ok(Self {
+            decompressor: zstd::bulk::Decompressor::with_dictionary(codec.dictionary())?,
+        })
+    }
+
+    pub fn decode_document(&mut self, payload: &[u8]) -> Result<NormalizedDocument> {
+        let decoded = self
+            .decompressor
+            .decompress(payload, MAX_DECOMPRESSED_PAYLOAD_BYTES)
+            .context("failed to decompress corpus document")?;
+        ciborium::from_reader(Cursor::new(decoded)).context("failed to decode corpus document")
     }
 }
 
@@ -281,6 +476,7 @@ pub struct Corpus {
     manifest: AaCorpusManifest,
     meta: CorpusMeta,
     stats: CorpusStats,
+    payload_codec: PayloadCodec,
     router_path: PathBuf,
     shard_paths: HashMap<usize, PathBuf>,
 }
@@ -570,6 +766,7 @@ impl Corpus {
             shard_paths.insert(shard.shard_id, path);
         }
 
+        let payload_codec = PayloadCodec::from_manifest(root, &manifest.payload_codec)?;
         let meta = CorpusMeta {
             source: manifest.source.clone(),
             refresh_id: manifest.refresh_id.clone(),
@@ -583,6 +780,7 @@ impl Corpus {
             stats: manifest.stats,
             meta,
             manifest,
+            payload_codec,
             router_path,
             shard_paths,
         })
@@ -606,7 +804,7 @@ impl Corpus {
             return Ok(None);
         };
         let path = self.shard_path(location.shard_id)?;
-        read_document_from_shard(&path, location.doc_seq)
+        read_document_from_shard(&path, location.doc_seq, &self.payload_codec)
     }
 
     pub fn read_documents(&self, document_ids: &[String]) -> Result<Vec<NormalizedDocument>> {
@@ -631,6 +829,7 @@ impl Corpus {
         for (shard_id, items) in by_shard {
             let path = self.shard_path(shard_id)?;
             let conn = open_read_connection(&path)?;
+            let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt =
                 conn.prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?;
 
@@ -640,7 +839,7 @@ impl Corpus {
                     .optional()?;
                 let payload =
                     payload.ok_or_else(|| anyhow::anyhow!("document not found: {document_id}"))?;
-                by_position[position] = Some(decode_document(&payload)?);
+                by_position[position] = Some(decoder.decode_document(&payload)?);
             }
         }
 
@@ -714,6 +913,7 @@ impl Corpus {
         for (shard_id, items) in by_shard {
             let path = self.shard_path(shard_id)?;
             let conn = open_read_connection(&path)?;
+            let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt =
                 conn.prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?;
 
@@ -728,7 +928,7 @@ impl Corpus {
                         doc_seq
                     )
                 })?;
-                by_position[position] = Some(decode_document(&payload)?);
+                by_position[position] = Some(decoder.decode_document(&payload)?);
             }
         }
 
@@ -751,11 +951,12 @@ impl Corpus {
         for shard in &self.manifest.shards {
             let path = self.shard_path(shard.shard_id)?;
             let conn = open_read_connection(&path)?;
+            let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt = conn.prepare_cached("SELECT payload FROM documents ORDER BY doc_seq")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let payload: Vec<u8> = row.get(0)?;
-                visit(decode_document(&payload)?)?;
+                visit(decoder.decode_document(&payload)?)?;
                 count += 1;
             }
         }
@@ -774,7 +975,16 @@ impl Corpus {
 }
 
 pub fn prepare_document(document: NormalizedDocument) -> Result<PreparedDocument> {
-    let payload = encode_document(&document)?;
+    let codec = PayloadCodec::plain_zstd(DEFAULT_PAYLOAD_ZSTD_LEVEL)?;
+    let mut encoder = PayloadEncoder::new(&codec)?;
+    prepare_document_with_encoder(document, &mut encoder)
+}
+
+pub fn prepare_document_with_encoder(
+    document: NormalizedDocument,
+    encoder: &mut PayloadEncoder,
+) -> Result<PreparedDocument> {
+    let payload = encoder.encode_document(&document)?;
     Ok(PreparedDocument {
         document_id: document.document_id,
         payload,
@@ -962,13 +1172,20 @@ fn lookup_document_location(
     .map_err(Into::into)
 }
 
-fn read_document_from_shard(path: &Path, doc_seq: i64) -> Result<Option<NormalizedDocument>> {
+fn read_document_from_shard(
+    path: &Path,
+    doc_seq: i64,
+    codec: &PayloadCodec,
+) -> Result<Option<NormalizedDocument>> {
     let conn = open_read_connection(path)?;
+    let mut decoder = PayloadDecoder::new(codec)?;
     let payload = conn
         .prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?
         .query_row([doc_seq], |row| row.get::<_, Vec<u8>>(0))
         .optional()?;
-    payload.map(|payload| decode_document(&payload)).transpose()
+    payload
+        .map(|payload| decoder.decode_document(&payload))
+        .transpose()
 }
 
 fn stream_document_locations_from_shard_path(
@@ -1009,17 +1226,11 @@ fn apply_read_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn encode_document(document: &NormalizedDocument) -> Result<Vec<u8>> {
+pub fn encode_document_cbor(document: &NormalizedDocument) -> Result<Vec<u8>> {
     let mut cbor = Vec::new();
-    ciborium::into_writer(document, &mut cbor).context("failed to encode corpus document")?;
-    zstd::stream::encode_all(Cursor::new(cbor), PAYLOAD_COMPRESSION_LEVEL)
-        .context("failed to compress corpus document")
-}
-
-fn decode_document(payload: &[u8]) -> Result<NormalizedDocument> {
-    let decoded = zstd::stream::decode_all(Cursor::new(payload))
-        .context("failed to decompress corpus document")?;
-    ciborium::from_reader(Cursor::new(decoded)).context("failed to decode corpus document")
+    ciborium::into_writer(document, &mut cbor)
+        .context("failed to encode corpus document as CBOR")?;
+    Ok(cbor)
 }
 
 fn format_elapsed(elapsed: std::time::Duration) -> String {
@@ -1180,6 +1391,9 @@ mod tests {
                 languages_any: vec!["en".to_string(), "fr".to_string()],
                 include_unknown_language: false,
             }),
+            payload_codec: super::PayloadCodecManifest::plain_zstd(
+                super::DEFAULT_PAYLOAD_ZSTD_LEVEL,
+            ),
             router_path: "router.sqlite".to_string(),
             stats: CorpusStats {
                 shard_count: 2,

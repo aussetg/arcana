@@ -123,6 +123,27 @@ ARCANA_CANARY_USE_NOCOW=1 bench/canary_live_aa.sh /path/to/aarecords-directory
 
 That is now the default behavior in `auto` mode on btrfs, and the canary scratch state is deleted after the run unless you set `ARCANA_CANARY_KEEP_STATE=1`.
 
+## Payload codec benchmark
+
+Use `payload_codec_bench` to test normalized-document payload compression without building a SQLite corpus or Tantivy index:
+
+```sh
+cargo run --release --example payload_codec_bench -- \
+  --input /path/to/aarecords-directory \
+  --max-shards 4 \
+  --language en,fr \
+  --train-docs 20000 \
+  --train-raw-mib 32 \
+  --test-docs 50000 \
+  --levels 3,6,9 \
+  --dict-sizes 65536,262144 \
+  --decode-docs 5000 \
+  --max-seconds 600 \
+  --output bench/runs/payload-codec/report.json
+```
+
+The benchmark streams records, holds only bounded dictionary-training samples in memory, and writes only a small report. It is meant to answer codec questions before any SSD-heavy corpus canary.
+
 To measure corpus writes and index writes separately, make the refresh corpus-only and enable the guarded reindex phase:
 
 ```sh
