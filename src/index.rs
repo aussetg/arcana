@@ -1,12 +1,10 @@
 use std::path::Path;
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tantivy::collector::TopDocs;
-use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, Occur, Query, QueryParser, RangeQuery, TermQuery,
-};
-use tantivy::schema::{FAST, INDEXED, STORED, STRING, Schema, SchemaBuilder, TEXT, Value};
+use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::schema::{NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, Value};
 use tantivy::tokenizer::{
     Language, LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream,
 };
@@ -47,8 +45,6 @@ pub struct DocumentLexicalIndex {
 
 #[derive(Debug, Clone)]
 pub struct DocumentLexicalFields {
-    pub document_id: tantivy::schema::Field,
-    pub source_adapter: tantivy::schema::Field,
     pub source_record_id: tantivy::schema::Field,
     pub title_text: tantivy::schema::Field,
     pub authors_text: tantivy::schema::Field,
@@ -60,9 +56,7 @@ pub struct DocumentLexicalFields {
     pub year: tantivy::schema::Field,
     pub language_codes: tantivy::schema::Field,
     pub extension: tantivy::schema::Field,
-    pub content_type: tantivy::schema::Field,
     pub primary_source: tantivy::schema::Field,
-    pub document_kind_hint: tantivy::schema::Field,
     pub source_rank: tantivy::schema::Field,
 }
 
@@ -75,9 +69,7 @@ pub struct DocumentLexicalSchema {
 pub fn document_lexical_schema() -> DocumentLexicalSchema {
     let mut builder = SchemaBuilder::default();
 
-    let document_id = builder.add_text_field("document_id", STRING | STORED);
-    let source_adapter = builder.add_text_field("source_adapter", STRING | STORED);
-    let source_record_id = builder.add_text_field("source_record_id", STRING | STORED);
+    let source_record_id = builder.add_text_field("source_record_id", STORED);
 
     let title_text = builder.add_text_field("title_text", TEXT | STORED);
     let authors_text = builder.add_text_field("authors_text", TEXT);
@@ -87,21 +79,17 @@ pub fn document_lexical_schema() -> DocumentLexicalSchema {
     let publisher_or_venue_text = builder.add_text_field("publisher_or_venue_text", TEXT | STORED);
     let edition_text = builder.add_text_field("edition_text", TEXT);
 
-    let year = builder.add_i64_field("year", INDEXED | FAST | STORED);
+    let year = builder.add_i64_field("year", NumericOptions::default().set_indexed().set_stored());
     let language_codes = builder.add_text_field("language_codes", STRING | STORED);
     let extension = builder.add_text_field("extension", STRING | STORED);
-    let content_type = builder.add_text_field("content_type", STRING | STORED);
-    let primary_source = builder.add_text_field("primary_source", STRING | STORED);
-    let document_kind_hint = builder.add_text_field("document_kind_hint", STRING | STORED);
-    let source_rank = builder.add_i64_field("source_rank", INDEXED | FAST | STORED);
+    let primary_source = builder.add_text_field("primary_source", STORED);
+    let source_rank = builder.add_i64_field("source_rank", STORED);
 
     let schema = builder.build();
 
     DocumentLexicalSchema {
         schema,
         fields: DocumentLexicalFields {
-            document_id,
-            source_adapter,
             source_record_id,
             title_text,
             authors_text,
@@ -113,9 +101,7 @@ pub fn document_lexical_schema() -> DocumentLexicalSchema {
             year,
             language_codes,
             extension,
-            content_type,
             primary_source,
-            document_kind_hint,
             source_rank,
         },
     }
@@ -155,6 +141,12 @@ impl DocumentLexicalIndex {
         let schema = document_lexical_schema();
         let index = Index::open_in_dir(index_dir)
             .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
+        if index.schema() != schema.schema {
+            bail!(
+                "Tantivy index schema at {} is incompatible; run `arcana source aa reindex`",
+                index_dir.display()
+            );
+        }
         let reader = index.reader()?;
 
         Ok(Self {
@@ -445,10 +437,9 @@ fn filtered_query(
     if let Some(year) = filters.year {
         clauses.push((
             Occur::Must,
-            Box::new(RangeQuery::new_i64_bounds(
-                "year".to_string(),
-                std::ops::Bound::Included(year as i64),
-                std::ops::Bound::Included(year as i64),
+            Box::new(TermQuery::new(
+                Term::from_field_i64(fields.year, year as i64),
+                tantivy::schema::IndexRecordOption::Basic,
             )),
         ));
     }
@@ -472,11 +463,9 @@ fn search_result_from_doc(
     let document: TantivyDocument = searcher.doc(address)?;
 
     let source_record_id = first_text(&document, fields.source_record_id).unwrap_or_default();
-    let document_id = first_text(&document, fields.document_id)
-        .unwrap_or_else(|| format!("aa:{source_record_id}"));
 
     Ok(SearchResult {
-        document_id,
+        document_id: format!("aa:{source_record_id}"),
         aa_id: source_record_id,
         title: first_text(&document, fields.title_text),
         author: first_text(&document, fields.authors_display),
@@ -512,11 +501,7 @@ fn to_tantivy_document(
     fields: &DocumentLexicalFields,
     document: &NormalizedDocument,
 ) -> TantivyDocument {
-    let mut tantivy_doc = doc!(
-        fields.document_id => document.document_id.clone(),
-        fields.source_adapter => document.source.adapter.clone(),
-        fields.source_record_id => document.source.record_id.clone(),
-    );
+    let mut tantivy_doc = doc!(fields.source_record_id => document.source.record_id.clone());
 
     if let Some(title) = &document.bibliographic.title {
         tantivy_doc.add_text(fields.title_text, title);
@@ -554,16 +539,8 @@ fn to_tantivy_document(
         tantivy_doc.add_text(fields.language_codes, language_code);
     }
 
-    if let Some(document_kind_hint) = &document.bibliographic.document_kind_hint {
-        tantivy_doc.add_text(fields.document_kind_hint, document_kind_hint);
-    }
-
     if let Some(extension) = &document.format.extension {
         tantivy_doc.add_text(fields.extension, extension);
-    }
-
-    if let Some(content_type) = &document.format.content_type {
-        tantivy_doc.add_text(fields.content_type, content_type);
     }
 
     if let Some(primary_source) = &document.source.primary_source {
@@ -645,6 +622,86 @@ mod tests {
     }
 
     #[test]
+    fn schema_indexes_only_retrieval_and_filter_fields() {
+        let schema = document_lexical_schema();
+        let field_names = schema
+            .schema
+            .fields()
+            .map(|(_, entry)| entry.name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            field_names,
+            vec![
+                "source_record_id",
+                "title_text",
+                "authors_text",
+                "authors_display",
+                "subjects_text",
+                "description_text",
+                "publisher_or_venue_text",
+                "edition_text",
+                "year",
+                "language_codes",
+                "extension",
+                "primary_source",
+                "source_rank",
+            ]
+        );
+
+        for field in [
+            schema.fields.source_record_id,
+            schema.fields.authors_display,
+            schema.fields.primary_source,
+            schema.fields.source_rank,
+        ] {
+            let entry = schema.schema.get_field_entry(field);
+            assert!(entry.is_stored());
+            assert!(!entry.is_indexed());
+            assert!(!entry.is_fast());
+        }
+
+        for field in [
+            schema.fields.title_text,
+            schema.fields.authors_text,
+            schema.fields.subjects_text,
+            schema.fields.description_text,
+            schema.fields.publisher_or_venue_text,
+            schema.fields.edition_text,
+            schema.fields.language_codes,
+            schema.fields.extension,
+        ] {
+            let entry = schema.schema.get_field_entry(field);
+            assert!(entry.is_indexed());
+            assert!(!entry.is_fast());
+        }
+
+        let year = schema.schema.get_field_entry(schema.fields.year);
+        assert!(year.is_indexed());
+        assert!(year.is_stored());
+        assert!(!year.is_fast());
+        assert!(!year.has_fieldnorms());
+    }
+
+    #[test]
+    fn rejects_an_incompatible_index_schema() {
+        let root = unique_temp_dir("incompatible-schema");
+        let index_dir = root.join("index");
+        fs::create_dir_all(&index_dir).unwrap();
+
+        let mut schema = tantivy::schema::Schema::builder();
+        schema.add_text_field("obsolete", tantivy::schema::STRING);
+        Index::create_in_dir(&index_dir, schema.build()).unwrap();
+
+        let error = DocumentLexicalIndex::open(&index_dir)
+            .err()
+            .expect("incompatible schema should be rejected")
+            .to_string();
+        assert!(error.contains("arcana source aa reindex"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn builds_searchable_tantivy_index_from_documents() {
         let root = unique_temp_dir("tantivy-build");
         let index_dir = root.join("index");
@@ -710,6 +767,36 @@ mod tests {
         let query = query_parser.parse_query("causal").unwrap();
         let docs = searcher.search(&query, &TopDocs::with_limit(5)).unwrap();
         assert_eq!(docs.len(), 1);
+
+        let index = DocumentLexicalIndex::open(&index_dir).unwrap();
+        let results = index
+            .search(
+                "causal",
+                &SearchFilters {
+                    language: Some("en".into()),
+                    extension: Some("pdf".into()),
+                    year: Some(2024),
+                    limit: 5,
+                },
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].document_id, "aa:123");
+        assert_eq!(results[0].primary_source.as_deref(), Some("libgen"));
+        assert_eq!(results[0].score_base_rank, Some(10));
+
+        let wrong_year = index
+            .search(
+                "causal",
+                &SearchFilters {
+                    language: None,
+                    extension: None,
+                    year: Some(2023),
+                    limit: 5,
+                },
+            )
+            .unwrap();
+        assert!(wrong_year.is_empty());
 
         let _ = fs::remove_dir_all(root);
     }
