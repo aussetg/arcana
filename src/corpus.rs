@@ -111,7 +111,7 @@ impl NormalizedDocument {
                 subjects: split_semicolon_list(record.subjects.as_deref()),
                 description: record.description.clone(),
                 year: record.year,
-                language_codes: language_codes(record.language.as_deref()),
+                language_codes: language_codes(&record.languages),
                 document_kind_hint: infer_document_kind(record.content_type.as_deref()),
             },
             format: FormatMetadata {
@@ -281,12 +281,18 @@ fn split_semicolon_list(value: Option<&str>) -> Vec<String> {
     out
 }
 
-fn language_codes(value: Option<&str>) -> Vec<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| vec![value.to_ascii_lowercase()])
-        .unwrap_or_default()
+fn language_codes(values: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(values.len());
+    let mut codes = Vec::with_capacity(values.len());
+
+    for value in values {
+        let code = value.trim().to_ascii_lowercase();
+        if !code.is_empty() && seen.insert(code.clone()) {
+            codes.push(code);
+        }
+    }
+
+    codes
 }
 
 fn infer_document_kind(content_type: Option<&str>) -> Option<String> {
@@ -346,7 +352,7 @@ mod tests {
                 ),
                 description: Some("A useful book".into()),
                 year: Some(2024),
-                language: Some("EN".into()),
+                languages: vec!["EN".into(), "fr".into(), "en".into()],
                 extension: Some("pdf".into()),
                 content_type: Some("book_nonfiction".into()),
                 filesize: Some(1234),
@@ -376,7 +382,7 @@ mod tests {
             document.bibliographic.subjects,
             vec!["Information retrieval", "Search systems"]
         );
-        assert_eq!(document.bibliographic.language_codes, vec!["en"]);
+        assert_eq!(document.bibliographic.language_codes, vec!["en", "fr"]);
         assert_eq!(
             document.bibliographic.document_kind_hint.as_deref(),
             Some("book")

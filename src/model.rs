@@ -13,7 +13,7 @@ pub struct FlatRecord {
     pub subjects: Option<String>,
     pub description: Option<String>,
     pub year: Option<i32>,
-    pub language: Option<String>,
+    pub languages: Vec<String>,
     pub extension: Option<String>,
     pub content_type: Option<String>,
     pub filesize: Option<i64>,

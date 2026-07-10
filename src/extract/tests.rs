@@ -11,7 +11,7 @@ fn flattens_selected_fields_and_codes() {
                 "search_title": "  Search Title  ",
                 "search_author": "Search Author",
                 "search_year": "2024",
-                "search_most_likely_language_code": ["en"],
+                "search_most_likely_language_code": ["en", "fr"],
                 "search_extension": "pdf",
                 "search_content_type": "book_nonfiction",
                 "search_filesize": "12345",
@@ -58,6 +58,7 @@ fn flattens_selected_fields_and_codes() {
         Some("Machine learning ; NLP ; Artificial Intelligence")
     );
     assert_eq!(extracted.record.year, Some(2024));
+    assert_eq!(extracted.record.languages, vec!["en", "fr"]);
     assert_eq!(extracted.record.filesize, Some(12345));
     assert_eq!(extracted.record.has_aa_downloads, Some(1));
     assert_eq!(extracted.record.has_torrent_paths, Some(0));

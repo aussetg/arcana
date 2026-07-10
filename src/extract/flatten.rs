@@ -207,7 +207,7 @@ fn flatten_document(document: SourceDocument) -> Result<ExtractedRecord> {
         ),
         description: first_description(search, unified),
         year: normalize::parse_year_of(search.and_then(|value| value.search_year.as_ref())),
-        language: preferred_text(
+        languages: preferred_texts(
             search.and_then(|value| value.search_most_likely_language_code.as_ref()),
             unified.and_then(|value| value.most_likely_language_codes.as_ref()),
         ),
@@ -290,6 +290,15 @@ fn preferred_text(search: Option<&RawValue>, unified: Option<&RawValue>) -> Opti
     .into_iter()
     .flatten()
     .next()
+}
+
+fn preferred_texts(search: Option<&RawValue>, unified: Option<&RawValue>) -> Vec<String> {
+    let search = normalize::cleaned_texts_of(search);
+    if search.is_empty() {
+        normalize::cleaned_texts_of(unified)
+    } else {
+        search
+    }
 }
 
 fn first_identifier(identifiers: Option<&IdentifiersUnified>, kind: &str) -> Option<String> {
