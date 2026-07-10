@@ -74,6 +74,7 @@ fn run_inner(args: SearchArgs) -> Result<()> {
         INDEX_KIND,
     );
 
+    let mut corpus = None;
     let (query_mode, query_text, results) = match selection {
         SearchSelection::Keyword(query) => {
             if !index_dir.exists() {
@@ -83,17 +84,20 @@ fn run_inner(args: SearchArgs) -> Result<()> {
                 );
             }
 
+            let index = crate::index::DocumentLexicalIndex::open(&index_dir)?;
+
             (
                 SearchQueryMode::Keyword,
                 query.clone(),
-                crate::index::search_document_lexical_index(&index_dir, &query, &filters)?,
+                index.search(&query, &filters)?,
             )
         }
-        SearchSelection::Exact { mode, kinds, value } => (
-            mode,
-            value.clone(),
-            exact_search_results(&corpus_path, kinds, &value, &filters)?,
-        ),
+        SearchSelection::Exact { mode, kinds, value } => {
+            let opened_corpus = crate::store::Corpus::open(&corpus_path)?;
+            let results = exact_search_results(&opened_corpus, kinds, &value, &filters)?;
+            corpus = Some(opened_corpus);
+            (mode, value, results)
+        }
     };
 
     let documents = if args.show_doc {
@@ -101,7 +105,11 @@ fn run_inner(args: SearchArgs) -> Result<()> {
             .iter()
             .map(|result| result.document_id.clone())
             .collect::<Vec<_>>();
-        Some(crate::store::read_documents(&corpus_path, &document_ids)?)
+        let corpus = match corpus.as_ref() {
+            Some(corpus) => corpus,
+            None => corpus.insert(crate::store::Corpus::open(&corpus_path)?),
+        };
+        Some(corpus.read_documents(&document_ids)?)
     } else {
         None
     };
@@ -129,12 +137,12 @@ fn run_inner(args: SearchArgs) -> Result<()> {
 }
 
 fn exact_search_results(
-    corpus_path: &std::path::Path,
+    corpus: &crate::store::Corpus,
     kinds: &[&str],
     value: &str,
     filters: &SearchFilters,
 ) -> Result<Vec<crate::model::SearchResult>> {
-    let mut documents = crate::store::read_documents_by_identifier(corpus_path, kinds, value)?;
+    let mut documents = corpus.read_documents_by_identifier(kinds, value)?;
     documents.retain(|document| matches_filters(document, filters));
     documents.sort_by(|left, right| {
         source_rank(right)

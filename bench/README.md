@@ -74,7 +74,9 @@ Useful flags:
 - `--json` — emit machine-readable JSON output
 - `--fail-on-miss` — exit non-zero if any quality case misses the largest configured hit@k
 
-The runner resolves the target index once and executes all cases in-process. Keyword cases run against Tantivy. Exact `isbn:` / `doi:` / `md5:` cases now follow the live CLI path and use the corpus directly.
+The runner opens the target Tantivy index and corpus once, then reuses those handles for every warmup and timed repetition. Keyword cases run against Tantivy. Exact `isbn:` / `doi:` / `md5:` cases follow the live CLI path and use the corpus directly.
+
+When either default live path is used, the runner holds the shared AA publication lock for the run so a refresh or reindex cannot replace the target underneath the open handles.
 
 By default it uses the live AA index path from config:
 

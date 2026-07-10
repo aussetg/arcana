@@ -160,9 +160,10 @@ struct LatencyStats {
 }
 
 struct SearchTarget {
-    index_dir: PathBuf,
-    corpus_path: PathBuf,
+    lexical_index: arcana::index::DocumentLexicalIndex,
+    corpus: arcana::store::Corpus,
     label: String,
+    _publication_lock: Option<arcana::workspace::SourcePublicationLock>,
 }
 
 fn default_limit() -> usize {
@@ -323,6 +324,12 @@ fn main() -> Result<()> {
 
 fn open_target(index_path: Option<PathBuf>, corpus_path: Option<PathBuf>) -> Result<SearchTarget> {
     let config = arcana::config::resolve()?;
+    let uses_live_target = index_path.is_none() || corpus_path.is_none();
+    let publication_lock = uses_live_target
+        .then(|| {
+            arcana::workspace::acquire_source_publication_read_lock(&config.state_path(), "aa")
+        })
+        .transpose()?;
     let index_dir = index_path.unwrap_or_else(|| {
         arcana::workspace::source_live_index_dir(
             &config.index_store_path(),
@@ -347,11 +354,14 @@ fn open_target(index_path: Option<PathBuf>, corpus_path: Option<PathBuf>) -> Res
         compact_tilde_path(&index_dir),
         compact_tilde_path(&corpus_path)
     );
+    let lexical_index = arcana::index::DocumentLexicalIndex::open(&index_dir)?;
+    let corpus = arcana::store::Corpus::open(&corpus_path)?;
 
     Ok(SearchTarget {
-        index_dir,
-        corpus_path,
+        lexical_index,
+        corpus,
         label,
+        _publication_lock: publication_lock,
     })
 }
 
@@ -361,12 +371,9 @@ fn execute_case(
     filters: &SearchFilters,
 ) -> Result<Vec<SearchResult>> {
     match selection {
-        SearchSelection::Keyword(query) => {
-            arcana::index::search_document_lexical_index(&target.index_dir, query, filters)
-        }
+        SearchSelection::Keyword(query) => target.lexical_index.search(query, filters),
         SearchSelection::Exact { kinds, value, .. } => {
-            let mut documents =
-                arcana::store::read_documents_by_identifier(&target.corpus_path, kinds, value)?;
+            let mut documents = target.corpus.read_documents_by_identifier(kinds, value)?;
             documents.retain(|document| matches_filters(document, filters));
             documents.sort_by(|left, right| {
                 source_rank(right)

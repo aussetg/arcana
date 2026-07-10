@@ -39,6 +39,12 @@ pub struct DocumentLexicalIndexBuilder {
     document_count: usize,
 }
 
+pub struct DocumentLexicalIndex {
+    index: Index,
+    reader: IndexReader,
+    fields: DocumentLexicalFields,
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentLexicalFields {
     pub document_id: tantivy::schema::Field,
@@ -144,19 +150,24 @@ impl DocumentLexicalIndexBuilder {
     }
 }
 
-pub fn search_document_lexical_index(
-    index_dir: &Path,
-    raw_query: &str,
-    filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
-    let schema = document_lexical_schema();
-    let index = Index::open_in_dir(index_dir)
-        .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
-    let reader = index.reader()?;
+impl DocumentLexicalIndex {
+    pub fn open(index_dir: &Path) -> Result<Self> {
+        let schema = document_lexical_schema();
+        let index = Index::open_in_dir(index_dir)
+            .with_context(|| format!("failed to open Tantivy index in {}", index_dir.display()))?;
+        let reader = index.reader()?;
 
-    let query = lexical_query(&index, &schema.fields, raw_query)?;
+        Ok(Self {
+            index,
+            reader,
+            fields: schema.fields,
+        })
+    }
 
-    collect_search_results(&schema.fields, &reader, Box::new(query), filters)
+    pub fn search(&self, raw_query: &str, filters: &SearchFilters) -> Result<Vec<SearchResult>> {
+        let query = lexical_query(&self.index, &self.fields, raw_query)?;
+        collect_search_results(&self.fields, &self.reader, query, filters)
+    }
 }
 
 fn lexical_query(
@@ -583,9 +594,9 @@ mod tests {
     use crate::query::SearchFilters;
 
     use super::{
-        BuildDocumentLexicalIndexOptions, DocumentLexicalIndexBuilder, LexicalAlias,
-        alias_title_pair_terms, document_lexical_schema, domain_title_queries,
-        lexical_query_aliases, search_document_lexical_index, significant_lexical_query,
+        BuildDocumentLexicalIndexOptions, DocumentLexicalIndex, DocumentLexicalIndexBuilder,
+        LexicalAlias, alias_title_pair_terms, document_lexical_schema, domain_title_queries,
+        lexical_query_aliases, significant_lexical_query,
     };
 
     fn unique_temp_dir(name: &str) -> std::path::PathBuf {
@@ -733,7 +744,8 @@ mod tests {
             year: None,
             limit: 10,
         };
-        let excluded = search_document_lexical_index(&index_dir, "rust -python", &filters).unwrap();
+        let index = DocumentLexicalIndex::open(&index_dir).unwrap();
+        let excluded = index.search("rust -python", &filters).unwrap();
         assert_eq!(
             excluded
                 .iter()
@@ -742,9 +754,7 @@ mod tests {
             vec!["aa:included"]
         );
 
-        let phrase =
-            search_document_lexical_index(&index_dir, "\"large language models\"", &filters)
-                .unwrap();
+        let phrase = index.search("\"large language models\"", &filters).unwrap();
         assert!(phrase.is_empty());
 
         let _ = fs::remove_dir_all(root);

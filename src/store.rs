@@ -1,3 +1,4 @@
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Cursor;
@@ -477,8 +478,13 @@ pub struct Corpus {
     meta: CorpusMeta,
     stats: CorpusStats,
     payload_codec: PayloadCodec,
-    router_path: PathBuf,
-    shard_paths: HashMap<usize, PathBuf>,
+    router: CachedReadConnection,
+    shards: HashMap<usize, CachedReadConnection>,
+}
+
+struct CachedReadConnection {
+    path: PathBuf,
+    connection: RefCell<Option<Connection>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -757,13 +763,13 @@ impl Corpus {
             );
         }
 
-        let mut shard_paths = HashMap::with_capacity(manifest.shards.len());
+        let mut shards = HashMap::with_capacity(manifest.shards.len());
         for shard in &manifest.shards {
             let path = root.join(&shard.db_path);
             if !path.exists() {
                 bail!("corpus manifest lists missing shard db {}", path.display());
             }
-            shard_paths.insert(shard.shard_id, path);
+            shards.insert(shard.shard_id, CachedReadConnection::new(path));
         }
 
         let payload_codec = PayloadCodec::from_manifest(root, &manifest.payload_codec)?;
@@ -781,8 +787,8 @@ impl Corpus {
             meta,
             manifest,
             payload_codec,
-            router_path,
-            shard_paths,
+            router: CachedReadConnection::new(router_path),
+            shards,
         })
     }
 
@@ -799,12 +805,12 @@ impl Corpus {
     }
 
     pub fn read_document(&self, document_id: &str) -> Result<Option<NormalizedDocument>> {
-        let router = open_read_connection(&self.router_path)?;
+        let router = self.router.connection()?;
         let Some(location) = lookup_document_location(&router, document_id)? else {
             return Ok(None);
         };
-        let path = self.shard_path(location.shard_id)?;
-        read_document_from_shard(&path, location.doc_seq, &self.payload_codec)
+        let shard = self.shard(location.shard_id)?.connection()?;
+        read_document_from_shard(&shard, location.doc_seq, &self.payload_codec)
     }
 
     pub fn read_documents(&self, document_ids: &[String]) -> Result<Vec<NormalizedDocument>> {
@@ -812,7 +818,7 @@ impl Corpus {
             return Ok(Vec::new());
         }
 
-        let router = open_read_connection(&self.router_path)?;
+        let router = self.router.connection()?;
         let mut by_shard: BTreeMap<usize, Vec<(usize, String, i64)>> = BTreeMap::new();
         for (position, document_id) in document_ids.iter().enumerate() {
             let Some(location) = lookup_document_location(&router, document_id)? else {
@@ -827,8 +833,7 @@ impl Corpus {
 
         let mut by_position: Vec<Option<NormalizedDocument>> = vec![None; document_ids.len()];
         for (shard_id, items) in by_shard {
-            let path = self.shard_path(shard_id)?;
-            let conn = open_read_connection(&path)?;
+            let conn = self.shard(shard_id)?.connection()?;
             let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt =
                 conn.prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?;
@@ -870,8 +875,7 @@ impl Corpus {
 
         let mut locations = BTreeSet::new();
         for shard in &self.manifest.shards {
-            let path = self.shard_path(shard.shard_id)?;
-            let conn = open_read_connection(&path)?;
+            let conn = self.shard(shard.shard_id)?.connection()?;
             let mut stmt = conn.prepare_cached(
                 "
                 SELECT doc_seq FROM identifiers
@@ -911,8 +915,7 @@ impl Corpus {
 
         let mut by_position: Vec<Option<NormalizedDocument>> = vec![None; locations.len()];
         for (shard_id, items) in by_shard {
-            let path = self.shard_path(shard_id)?;
-            let conn = open_read_connection(&path)?;
+            let conn = self.shard(shard_id)?.connection()?;
             let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt =
                 conn.prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?;
@@ -949,8 +952,7 @@ impl Corpus {
     ) -> Result<usize> {
         let mut count = 0usize;
         for shard in &self.manifest.shards {
-            let path = self.shard_path(shard.shard_id)?;
-            let conn = open_read_connection(&path)?;
+            let conn = self.shard(shard.shard_id)?.connection()?;
             let mut decoder = PayloadDecoder::new(&self.payload_codec)?;
             let mut stmt = conn.prepare_cached("SELECT payload FROM documents ORDER BY doc_seq")?;
             let mut rows = stmt.query([])?;
@@ -963,13 +965,32 @@ impl Corpus {
         Ok(count)
     }
 
-    fn shard_path(&self, shard_id: usize) -> Result<PathBuf> {
-        self.shard_paths.get(&shard_id).cloned().ok_or_else(|| {
+    fn shard(&self, shard_id: usize) -> Result<&CachedReadConnection> {
+        self.shards.get(&shard_id).ok_or_else(|| {
             anyhow::anyhow!(
                 "corpus router references unknown shard_id {} under {}",
                 shard_id,
                 self.root.display()
             )
+        })
+    }
+}
+
+impl CachedReadConnection {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            connection: RefCell::new(None),
+        }
+    }
+
+    fn connection(&self) -> Result<Ref<'_, Connection>> {
+        if self.connection.borrow().is_none() {
+            *self.connection.borrow_mut() = Some(open_read_connection(&self.path)?);
+        }
+
+        Ref::filter_map(self.connection.borrow(), Option::as_ref).map_err(|_| {
+            anyhow::anyhow!("read connection cache is empty for {}", self.path.display())
         })
     }
 }
@@ -1173,11 +1194,10 @@ fn lookup_document_location(
 }
 
 fn read_document_from_shard(
-    path: &Path,
+    conn: &Connection,
     doc_seq: i64,
     codec: &PayloadCodec,
 ) -> Result<Option<NormalizedDocument>> {
-    let conn = open_read_connection(path)?;
     let mut decoder = PayloadDecoder::new(codec)?;
     let payload = conn
         .prepare_cached("SELECT payload FROM documents WHERE doc_seq = ?")?
@@ -1462,6 +1482,34 @@ mod tests {
                 input_path: "/tmp/input".to_string(),
                 subset: manifest.subset.clone(),
             }
+        );
+
+        let corpus = super::Corpus::open(&root).unwrap();
+        assert!(corpus.router.connection.borrow().is_none());
+        assert!(
+            corpus
+                .shards
+                .values()
+                .all(|shard| shard.connection.borrow().is_none())
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                corpus.read_document("aa:example-0").unwrap(),
+                Some(doc0.clone())
+            );
+            assert_eq!(
+                corpus
+                    .read_documents_by_identifier(&["md5"], "abcdef0123456789abcdef0123456789")
+                    .unwrap(),
+                vec![doc0.clone()]
+            );
+        }
+        assert!(corpus.router.connection.borrow().is_some());
+        assert!(
+            corpus
+                .shards
+                .values()
+                .all(|shard| shard.connection.borrow().is_some())
         );
 
         let _ = fs::remove_dir_all(root);
