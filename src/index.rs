@@ -173,7 +173,10 @@ fn lexical_query(
         return Ok(Box::new(base_query));
     }
 
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Should, Box::new(base_query))];
+    // The parsed query defines the result set. The clauses below are ranking
+    // signals only; making the base query optional would let them bypass
+    // phrases, required terms, and exclusions in the user's query.
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(base_query))];
 
     if significant_query.len() >= 2 {
         let mut all_terms_parser = title_author_query_parser(index, fields);
@@ -577,11 +580,12 @@ mod tests {
     use crate::corpus::{
         BibliographicMetadata, FormatMetadata, NormalizedDocument, RankingHints, SourceProvenance,
     };
+    use crate::query::SearchFilters;
 
     use super::{
         BuildDocumentLexicalIndexOptions, DocumentLexicalIndexBuilder, LexicalAlias,
         alias_title_pair_terms, document_lexical_schema, domain_title_queries,
-        lexical_query_aliases, significant_lexical_query,
+        lexical_query_aliases, search_document_lexical_index, significant_lexical_query,
     };
 
     fn unique_temp_dir(name: &str) -> std::path::PathBuf {
@@ -592,6 +596,41 @@ mod tests {
         let path = std::env::temp_dir().join(format!("arcana-index-test-{name}-{nonce}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn document_with_title(record_id: &str, title: &str) -> NormalizedDocument {
+        NormalizedDocument {
+            document_id: format!("aa:{record_id}"),
+            source: SourceProvenance {
+                adapter: "aa".into(),
+                record_id: record_id.into(),
+                namespace: "aa".into(),
+                primary_source: None,
+                record_kind_hint: None,
+            },
+            identifiers: vec![],
+            bibliographic: BibliographicMetadata {
+                title: Some(title.into()),
+                authors_display: None,
+                authors: vec![],
+                publisher_or_venue: None,
+                edition: None,
+                subjects: vec![],
+                description: None,
+                year: None,
+                language_codes: vec![],
+                document_kind_hint: None,
+            },
+            format: FormatMetadata {
+                extension: None,
+                content_type: None,
+                filesize_bytes: None,
+                original_filename: None,
+                cover_url: None,
+            },
+            source_hints: None,
+            ranking_hints: None,
+        }
     }
 
     #[test]
@@ -660,6 +699,53 @@ mod tests {
         let query = query_parser.parse_query("causal").unwrap();
         let docs = searcher.search(&query, &TopDocs::with_limit(5)).unwrap();
         assert_eq!(docs.len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ranking_boosts_do_not_expand_the_parsed_query_match_set() {
+        let root = unique_temp_dir("query-semantics");
+        let index_dir = root.join("index");
+        fs::create_dir_all(&index_dir).unwrap();
+
+        let mut builder = DocumentLexicalIndexBuilder::create(
+            &index_dir,
+            BuildDocumentLexicalIndexOptions {
+                jobs: None,
+                writer_threads: Some(1),
+                writer_memory_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        for document in [
+            document_with_title("excluded", "Rust Python Handbook"),
+            document_with_title("included", "Rust Handbook"),
+            document_with_title("non-phrase", "Large Practical Language Models"),
+        ] {
+            builder.add_document(&document).unwrap();
+        }
+        builder.finish().unwrap();
+
+        let filters = SearchFilters {
+            language: None,
+            extension: None,
+            year: None,
+            limit: 10,
+        };
+        let excluded = search_document_lexical_index(&index_dir, "rust -python", &filters).unwrap();
+        assert_eq!(
+            excluded
+                .iter()
+                .map(|result| result.document_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aa:included"]
+        );
+
+        let phrase =
+            search_document_lexical_index(&index_dir, "\"large language models\"", &filters)
+                .unwrap();
+        assert!(phrase.is_empty());
 
         let _ = fs::remove_dir_all(root);
     }
