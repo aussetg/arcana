@@ -64,6 +64,8 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     };
 
     let config = crate::config::resolve()?;
+    let publication_lock =
+        crate::workspace::acquire_source_publication_read_lock(&config.state_path(), SOURCE)?;
     let corpus_path = crate::workspace::source_live_corpus_dir(&config.corpus_store_path(), SOURCE);
     let index_dir = crate::workspace::source_live_index_dir(
         &config.index_store_path(),
@@ -103,6 +105,7 @@ fn run_inner(args: SearchArgs) -> Result<()> {
     } else {
         None
     };
+    drop(publication_lock);
 
     let mut report = SearchReport::new(query_mode, query_text, &filters, results);
     if let Some(documents) = documents.as_ref() {

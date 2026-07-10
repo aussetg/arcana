@@ -383,12 +383,6 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
                 options.writer_memory_mb,
             )?;
         }
-        crate::workspace::publish_directory(&staging_corpus_path, &live_corpus_path)?;
-        if options.build_index {
-            crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
-        } else {
-            crate::workspace::remove_path_if_exists(&live_index_dir)?;
-        }
 
         let state = LiveState {
             source: SOURCE.to_string(),
@@ -405,8 +399,12 @@ pub fn execute_refresh(config: &ResolvedConfig, options: &RefreshOptions) -> Res
             filtered_out_document_count: stats.filtered_out_document_count,
             identifier_count: stats.identifier_count,
         };
-        crate::workspace::write_yaml_atomic(
-            &crate::workspace::source_state_file(&state_path, SOURCE),
+        publish_refresh_artifacts(
+            &state_path,
+            &staging_corpus_path,
+            &live_corpus_path,
+            options.build_index.then_some(staging_index_dir.as_path()),
+            &live_index_dir,
             &state,
         )?;
 
@@ -482,7 +480,6 @@ pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Res
             INDEX_ENGINE,
             INDEX_KIND,
         );
-        crate::workspace::publish_directory(&staging_index_dir, &live_index_dir)?;
 
         let state = LiveState {
             source: SOURCE.to_string(),
@@ -499,10 +496,7 @@ pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Res
             filtered_out_document_count: stats.filtered_out_document_count,
             identifier_count: stats.identifier_count,
         };
-        crate::workspace::write_yaml_atomic(
-            &crate::workspace::source_state_file(&state_path, SOURCE),
-            &state,
-        )?;
+        publish_reindex_artifacts(&state_path, &staging_index_dir, &live_index_dir, &state)?;
 
         Ok(RefreshReport {
             report_version: REPORT_VERSION,
@@ -531,6 +525,103 @@ pub fn execute_reindex(config: &ResolvedConfig, options: &ReindexOptions) -> Res
     result
 }
 
+fn publish_refresh_artifacts(
+    state_path: &Path,
+    staging_corpus_path: &Path,
+    live_corpus_path: &Path,
+    staging_index_path: Option<&Path>,
+    live_index_path: &Path,
+    state: &LiveState,
+) -> Result<()> {
+    let (corpus_swap, index_swap) = {
+        let _lock = crate::workspace::acquire_source_publication_write_lock(state_path, SOURCE)?;
+        let mut corpus_swap =
+            crate::workspace::DirectorySwap::replace(staging_corpus_path, live_corpus_path)?;
+        let index_swap = match staging_index_path {
+            Some(staging_index_path) => {
+                crate::workspace::DirectorySwap::replace(staging_index_path, live_index_path)
+            }
+            None => crate::workspace::DirectorySwap::remove(live_index_path),
+        };
+        let mut index_swap = match index_swap {
+            Ok(swap) => swap,
+            Err(error) => {
+                return Err(rollback_publication(error, &mut [&mut corpus_swap]));
+            }
+        };
+
+        if let Err(error) = crate::workspace::write_yaml_atomic(
+            &crate::workspace::source_state_file(state_path, SOURCE),
+            state,
+        ) {
+            return Err(rollback_publication(
+                error,
+                &mut [&mut index_swap, &mut corpus_swap],
+            ));
+        }
+
+        corpus_swap.commit();
+        index_swap.commit();
+        (corpus_swap, index_swap)
+    };
+
+    cleanup_committed_swap("corpus", corpus_swap);
+    cleanup_committed_swap("index", index_swap);
+    Ok(())
+}
+
+fn publish_reindex_artifacts(
+    state_path: &Path,
+    staging_index_path: &Path,
+    live_index_path: &Path,
+    state: &LiveState,
+) -> Result<()> {
+    let index_swap = {
+        let _lock = crate::workspace::acquire_source_publication_write_lock(state_path, SOURCE)?;
+        let mut index_swap =
+            crate::workspace::DirectorySwap::replace(staging_index_path, live_index_path)?;
+
+        if let Err(error) = crate::workspace::write_yaml_atomic(
+            &crate::workspace::source_state_file(state_path, SOURCE),
+            state,
+        ) {
+            return Err(rollback_publication(error, &mut [&mut index_swap]));
+        }
+
+        index_swap.commit();
+        index_swap
+    };
+
+    cleanup_committed_swap("index", index_swap);
+    Ok(())
+}
+
+fn cleanup_committed_swap(label: &str, swap: crate::workspace::DirectorySwap) {
+    if let Err(error) = swap.cleanup() {
+        eprintln!("warning: failed to remove previous live {label}: {error:#}");
+    }
+}
+
+fn rollback_publication(
+    error: anyhow::Error,
+    swaps: &mut [&mut crate::workspace::DirectorySwap],
+) -> anyhow::Error {
+    let rollback_errors = swaps
+        .iter_mut()
+        .filter_map(|swap| swap.rollback().err())
+        .map(|error| format!("{error:#}"))
+        .collect::<Vec<_>>();
+
+    if rollback_errors.is_empty() {
+        error
+    } else {
+        anyhow::anyhow!(
+            "publication failed: {error:#}; rollback also failed: {}",
+            rollback_errors.join("; ")
+        )
+    }
+}
+
 pub fn load_live_state(config: &ResolvedConfig) -> Result<Option<LiveState>> {
     let path = crate::workspace::source_state_file(&config.state_path(), SOURCE);
     if !path.exists() {
@@ -550,6 +641,8 @@ pub fn load_live_state(config: &ResolvedConfig) -> Result<Option<LiveState>> {
 }
 
 pub fn show_live_state(config: &ResolvedConfig) -> Result<Option<ShowReport>> {
+    let _publication_lock =
+        crate::workspace::acquire_source_publication_read_lock(&config.state_path(), SOURCE)?;
     let Some(state) = load_live_state(config)? else {
         return Ok(None);
     };
@@ -637,7 +730,11 @@ pub fn execute_download(
     options: &DownloadOptions,
 ) -> Result<DownloadReport> {
     let corpus_path = crate::workspace::source_live_corpus_dir(&config.corpus_store_path(), SOURCE);
-    let resolved = resolve_document(&corpus_path, selector)?;
+    let resolved = {
+        let _publication_lock =
+            crate::workspace::acquire_source_publication_read_lock(&config.state_path(), SOURCE)?;
+        resolve_document(&corpus_path, selector)?
+    };
 
     if resolved.document.source.adapter != SOURCE {
         bail!(
@@ -1991,9 +2088,9 @@ mod tests {
     use tiny_http::{Method, Response, Server};
 
     use super::{
-        DownloadOptions, DownloadSelector, FilenameMode, SOURCE, compute_md5, execute_download,
-        extract_template_urls, parse_anna_base_urls_from_wikitext, sanitize_file_name,
-        verify_file_md5,
+        DownloadOptions, DownloadSelector, FilenameMode, LiveState, SOURCE, compute_md5,
+        execute_download, extract_template_urls, parse_anna_base_urls_from_wikitext,
+        publish_refresh_artifacts, sanitize_file_name, verify_file_md5,
     };
     use crate::config::{Resolved, ResolvedConfig, ValueSource};
     use crate::corpus::{
@@ -2043,6 +2140,24 @@ mod tests {
                 value: "https://annas-archive.gl/dyn/api/fast_download.json".to_string(),
                 source: ValueSource::Default,
             },
+        }
+    }
+
+    fn test_live_state(refresh_id: &str, corpus_path: &Path, index_path: &Path) -> LiveState {
+        LiveState {
+            source: SOURCE.to_string(),
+            refresh_id: refresh_id.to_string(),
+            refreshed_at: "2026-07-10T00:00:00Z".to_string(),
+            input_path: "/tmp/input".to_string(),
+            subset: None,
+            corpus_path: corpus_path.display().to_string(),
+            index_path: index_path.display().to_string(),
+            index_built: true,
+            shard_count: 1,
+            parsed_document_count: 1,
+            document_count: 1,
+            filtered_out_document_count: 0,
+            identifier_count: 1,
         }
     }
 
@@ -2150,6 +2265,72 @@ mod tests {
             extract_template_urls("* {{URL | https://annas-archive.gl/}}"),
             vec!["https://annas-archive.gl".to_string()]
         );
+    }
+
+    #[test]
+    fn failed_publication_restores_the_previous_corpus_and_index() {
+        let root = temp_root("publication-rollback");
+        let state_path = root.join("state");
+        let live_corpus = root.join("live-corpus");
+        let staging_corpus = root.join("staging-corpus");
+        let live_index = root.join("live-index");
+        let staging_index = root.join("staging-index");
+
+        for (path, marker) in [
+            (&live_corpus, "old-corpus"),
+            (&staging_corpus, "new-corpus"),
+            (&live_index, "old-index"),
+            (&staging_index, "new-index"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join(marker), b"").unwrap();
+        }
+
+        let state_file = crate::workspace::source_state_file(&state_path, SOURCE);
+        let old_state = test_live_state("old", &live_corpus, &live_index);
+        crate::workspace::write_yaml_atomic(&state_file, &old_state).unwrap();
+
+        let new_state = test_live_state("new", &live_corpus, &live_index);
+        let missing_index = root.join("missing-index");
+        let error = publish_refresh_artifacts(
+            &state_path,
+            &staging_corpus,
+            &live_corpus,
+            Some(&missing_index),
+            &live_index,
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("failed to publish"));
+        assert!(live_corpus.join("old-corpus").exists());
+        assert!(staging_corpus.join("new-corpus").exists());
+        assert!(live_index.join("old-index").exists());
+
+        std::fs::create_dir(state_file.parent().unwrap().join(".state.yaml.staging")).unwrap();
+
+        let error = publish_refresh_artifacts(
+            &state_path,
+            &staging_corpus,
+            &live_corpus,
+            Some(&staging_index),
+            &live_index,
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("failed to write"));
+
+        assert!(live_corpus.join("old-corpus").exists());
+        assert!(staging_corpus.join("new-corpus").exists());
+        assert!(live_index.join("old-index").exists());
+        assert!(staging_index.join("new-index").exists());
+        let persisted: LiveState = serde_yaml::from_str(
+            &std::fs::read_to_string(crate::workspace::source_state_file(&state_path, SOURCE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.refresh_id, "old");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
