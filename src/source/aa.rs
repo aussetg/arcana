@@ -1355,8 +1355,6 @@ fn maybe_report_for_existing_destination(
         );
     }
 
-    fs::remove_file(destination)
-        .with_context(|| format!("failed to remove {}", destination.display()))?;
     Ok(None)
 }
 
@@ -1389,14 +1387,8 @@ fn download_missing_file(
         &resolution.download_url,
         &destination,
         options.replace_existing,
+        options.verify_md5.then_some(resolved.md5.as_str()),
     )?;
-
-    if options.verify_md5 {
-        if let Err(error) = verify_file_md5(&destination, &resolved.md5) {
-            let _ = fs::remove_file(&destination);
-            return Err(error).context("download verification failed; removed downloaded file");
-        }
-    }
 
     Ok(report(
         selector,
@@ -1790,14 +1782,10 @@ fn download_to_path(
     url: &str,
     destination: &Path,
     replace_existing: bool,
+    expected_md5: Option<&str>,
 ) -> Result<DownloadTransferResult> {
-    if destination.exists() {
-        if replace_existing {
-            fs::remove_file(destination)
-                .with_context(|| format!("failed to remove {}", destination.display()))?;
-        } else {
-            bail!("destination already exists: {}", destination.display());
-        }
+    if destination.exists() && !replace_existing {
+        bail!("destination already exists: {}", destination.display());
     }
 
     let part_path = part_path_for(destination);
@@ -1855,6 +1843,21 @@ fn download_to_path(
         .copy_to(&mut file)
         .with_context(|| format!("failed to write {}", part_path.display()))?;
     drop(file);
+
+    if let Some(expected_md5) = expected_md5
+        && let Err(error) = verify_file_md5(&part_path, expected_md5)
+    {
+        return match fs::remove_file(&part_path) {
+            Ok(()) => Err(error).context(
+                "download verification failed; removed partial download and left the destination unchanged",
+            ),
+            Err(cleanup_error) => Err(error).context(format!(
+                "download verification failed; destination is unchanged, but failed to remove {}: {}",
+                part_path.display(),
+                cleanup_error,
+            )),
+        };
+    }
 
     fs::rename(&part_path, destination).with_context(|| {
         format!(
@@ -2440,12 +2443,80 @@ mod tests {
             &format!("http://{address}/file"),
             &destination,
             false,
+            None,
         )
         .unwrap();
 
         assert!(result.resumed_partial);
         assert_eq!(std::fs::read(destination).unwrap(), b"helloworld");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_setup_preserves_existing_destination() {
+        let root = temp_root("replacement-setup-failure");
+        seed_document_store(&root);
+        let mut config = test_config(&root);
+        config.secret_key_env.value = "ARCANA_TEST_MISSING_SECRET_KEY".to_string();
+
+        let output_dir = root.join("downloads");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("book.pdf");
+        std::fs::write(&destination, b"keep-me").unwrap();
+
+        let error = execute_download(
+            &config,
+            &DownloadSelector::DocumentId("aa:aa-nof1-1".to_string()),
+            &DownloadOptions {
+                output_dir,
+                output_name: Some("book.pdf".to_string()),
+                filename_mode: FilenameMode::Original,
+                path_index: None,
+                domain_index: None,
+                replace_existing: true,
+                verify_md5: true,
+                api_url: Some("https://example.invalid/api".to_string()),
+                wikipedia_raw_url: None,
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("ARCANA_TEST_MISSING_SECRET_KEY"));
+        assert_eq!(std::fs::read(destination).unwrap(), b"keep-me");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_verification_preserves_existing_destination() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::from_listener(listener, None).unwrap();
+        let handle = thread::spawn(move || {
+            let request = server.recv().unwrap();
+            request
+                .respond(Response::from_data(b"bad replacement".to_vec()).with_status_code(200))
+                .unwrap();
+        });
+
+        let root = temp_root("replacement-verification-failure");
+        let destination = root.join("book.pdf");
+        let part_path = destination.with_file_name("book.pdf.part");
+        std::fs::write(&destination, b"keep-me").unwrap();
+
+        let error = super::download_to_path(
+            &super::http_client().unwrap(),
+            &format!("http://{address}/file"),
+            &destination,
+            true,
+            Some("900150983cd24fb0d6963f7d28e17f72"),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("download verification failed"));
+        assert_eq!(std::fs::read(destination).unwrap(), b"keep-me");
+        assert!(!part_path.exists());
+        handle.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
